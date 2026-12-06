@@ -1,17 +1,21 @@
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, TextEdit};
-use serde_json::{Map, json};
-use std::fs;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
+};
+use serde_json::{Map, Value, json};
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use super::runtime::run_root_cli;
-use super::theme::{
-    ACCENT_SELECTION_BG, INK_MUTED, INK_ON_SELECTION, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER,
-    STATUS_WARN, SURFACE_HOVER, TYPE_META, secondary_button, section_frame, section_heading,
-};
-use super::{ControlCenterApp, DaemonSnapshot, StatusNotice};
+use super::theme::*;
+use super::{ActiveTab, ControlCenterApp, DaemonSnapshot, StatusNotice};
 use crate::audit_view::{AuditEntry, Severity, parse_entries};
+
+pub const LOG_LIMIT_PRESETS: [usize; 4] = [50, 200, 500, 1000];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogFilterMode {
@@ -23,7 +27,15 @@ pub enum LogFilterMode {
 }
 
 impl LogFilterMode {
-    fn label(self) -> &'static str {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Allowed,
+        Self::BlockedOrError,
+        Self::DangerOrBypass,
+        Self::SessionOrPolicy,
+    ];
+
+    pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Allowed => "Allowed",
@@ -34,13 +46,28 @@ impl LogFilterMode {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LogsAsyncData {
     pub loading: bool,
     pub loaded_once: bool,
     pub requires_auth: bool,
     pub entries: Vec<AuditEntry>,
     pub error: Option<String>,
+}
+
+impl LogsAsyncData {
+    fn finish(&mut self, res: Result<Option<Vec<String>>, String>) {
+        self.loading = false;
+        match res {
+            Ok(Some(l)) => {
+                (self.entries, self.loaded_once, self.requires_auth) =
+                    (parse_entries(l), true, false);
+            }
+            // Never auto-spawn pkexec on tab switch; wait for explicit user action.
+            Ok(None) => self.requires_auth = true,
+            Err(e) => self.error = Some(e),
+        }
+    }
 }
 
 pub struct LogsTabState {
@@ -51,16 +78,15 @@ pub struct LogsTabState {
     pub session_filter: String,
     pub search_query: String,
     pub selected_seq: Option<usize>,
+    pub export_open: bool,
     pub export_path: String,
     pub export_feedback: Option<StatusNotice>,
+    scroll_to_selected: bool,
 }
 
 impl Default for LogsTabState {
     fn default() -> Self {
-        let default_export = std::env::temp_dir()
-            .join("agent-root-runner-audit-export.jsonl")
-            .display()
-            .to_string();
+        let p = std::env::temp_dir().join("agent-root-runner-audit-export.jsonl");
         Self {
             data: Arc::new(Mutex::new(LogsAsyncData::default())),
             initialized: false,
@@ -69,727 +95,803 @@ impl Default for LogsTabState {
             session_filter: String::new(),
             search_query: String::new(),
             selected_seq: None,
-            export_path: default_export,
+            export_open: false,
+            export_path: p.display().to_string(),
             export_feedback: None,
+            scroll_to_selected: false,
         }
     }
 }
 
-pub fn entry_matches_filter(
-    entry: &AuditEntry,
-    mode: LogFilterMode,
-    session_filter: &str,
-    search_query: &str,
-) -> bool {
-    let mode_ok = match mode {
-        LogFilterMode::All => true,
-        LogFilterMode::Allowed => entry.severity == Severity::Success,
-        LogFilterMode::BlockedOrError => entry.severity == Severity::Danger,
-        LogFilterMode::DangerOrBypass => {
-            if let Some(v) = &entry.parsed {
-                v["danger_mode"].as_bool() == Some(true)
-                    || v["disabled_categories"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty())
-                    || entry.event_type == "GUARDRAILS_UPDATED"
-            } else {
-                false
+impl LogsTabState {
+    fn reset_filters(&mut self) {
+        self.filter_mode = LogFilterMode::All;
+        self.session_filter.clear();
+        self.search_query.clear();
+    }
+}
+
+pub fn entry_matches_mode(e: &AuditEntry, mode: LogFilterMode) -> bool {
+    const POLICY: &str = "ARM|ARM_EXTEND|DISARM|TIMEOUT_LOCK|QUOTA_LOCK|QUOTA_REFUND|GUARDRAILS_UPDATED|DAEMON_START|DAEMON_STOP";
+    use LogFilterMode::*;
+    match mode {
+        All => true,
+        Allowed => e.severity == Severity::Success,
+        BlockedOrError => e.severity == Severity::Danger,
+        DangerOrBypass => {
+            e.event_type == "GUARDRAILS_UPDATED"
+                || e.parsed.as_ref().is_some_and(|v| {
+                    v["danger_mode"].as_bool() == Some(true)
+                        || v["disabled_categories"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                })
+        }
+        SessionOrPolicy => POLICY.split('|').any(|k| k == e.event_type),
+    }
+}
+
+pub fn entry_matches_filter(e: &AuditEntry, mode: LogFilterMode, sess: &str, query: &str) -> bool {
+    let s = sess.trim();
+    let q = query.trim().to_ascii_lowercase();
+    entry_matches_mode(e, mode)
+        && (s.is_empty() || json_str(e, "session_id").unwrap_or("").contains(s))
+        && (q.is_empty() || e.raw.to_ascii_lowercase().contains(&q))
+}
+
+pub fn compute_category_counts(entries: &[AuditEntry], sess: &str, query: &str) -> [usize; 5] {
+    let mut c = [0usize; 5];
+    for e in entries {
+        if entry_matches_filter(e, LogFilterMode::All, sess, query) {
+            for m in LogFilterMode::ALL {
+                c[m as usize] += usize::from(entry_matches_mode(e, m));
             }
         }
-        LogFilterMode::SessionOrPolicy => matches!(
-            entry.event_type.as_str(),
-            "ARM"
-                | "ARM_EXTEND"
-                | "DISARM"
-                | "TIMEOUT_LOCK"
-                | "QUOTA_LOCK"
-                | "QUOTA_REFUND"
-                | "GUARDRAILS_UPDATED"
-                | "DAEMON_START"
-                | "DAEMON_STOP"
-        ),
+    }
+    c
+}
+
+pub fn step_selection(filtered: &[&AuditEntry], cur: Option<usize>, delta: isize) -> Option<usize> {
+    if filtered.is_empty() {
+        return None;
+    }
+    let last = (filtered.len() - 1) as isize;
+    let idx = match cur.and_then(|seq| filtered.iter().position(|e| e.seq == seq)) {
+        Some(i) => (i as isize + delta).clamp(0, last) as usize,
+        None if delta < 0 => last as usize,
+        None => 0,
     };
-    if !mode_ok {
-        return false;
-    }
-
-    let sess = session_filter.trim();
-    if !sess.is_empty() {
-        let entry_sess = entry
-            .parsed
-            .as_ref()
-            .and_then(|v| v["session_id"].as_str())
-            .unwrap_or("");
-        if !entry_sess.contains(sess) {
-            return false;
-        }
-    }
-
-    let q = search_query.trim().to_ascii_lowercase();
-    if !q.is_empty() {
-        let hay = entry.raw.to_ascii_lowercase();
-        if !hay.contains(&q) {
-            return false;
-        }
-    }
-    true
+    Some(filtered[idx].seq)
 }
 
 pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usize, String> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory: {e}"))?;
+    if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p).map_err(|e| format!("Cannot create directory: {e}"))?;
     }
-    let mut payload = String::new();
-    for entry in entries {
-        payload.push_str(&entry.raw);
-        if !entry.raw.ends_with('\n') {
-            payload.push('\n');
+    let mut out = String::new();
+    for e in entries {
+        out.push_str(&e.raw);
+        if !e.raw.ends_with('\n') {
+            out.push('\n');
         }
     }
-    fs::write(dest, payload).map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+    fs::write(dest, out).map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
     Ok(entries.len())
 }
 
+/// Returns `Ok(Some(lines))` on success, `Ok(None)` when `-32003` requires admin auth.
+fn query_logs_rpc(sock: &Path, limit: usize, t: Duration) -> Result<Option<Vec<String>>, String> {
+    let p = Map::from_iter([("limit".into(), json!(limit))]);
+    match crate::rpc::rpc(sock, "logs", p, t) {
+        Ok(r) if r.get("error").is_none() => {
+            let arr = r["result"]["lines"].as_array().into_iter().flatten();
+            let lines = arr.filter_map(|v| v.as_str().map(str::to_string)).collect();
+            Ok(Some(lines))
+        }
+        Ok(r) if r["error"]["code"].as_i64() == Some(-32003) => Ok(None),
+        Ok(r) => Err(r["error"]["message"]
+            .as_str()
+            .unwrap_or("Failed to query logs")
+            .into()),
+        Err(e) => Err(format!("Cannot reach daemon for logs: {e}")),
+    }
+}
+
 impl ControlCenterApp {
-    pub(crate) fn render_logs_tab(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
-        if !self.logs.initialized {
+    pub(crate) fn render_logs_tab(&mut self, ui: &mut Ui, snap: &DaemonSnapshot) {
+        if snap.online && !self.logs.initialized {
             self.logs.initialized = true;
             self.probe_logs_unprivileged(ui.ctx().clone());
         }
+        let view = self.logs.data.lock().map(|d| d.clone()).unwrap_or_default();
+        let l = &self.logs;
+        let filtered: Vec<_> = view
+            .entries
+            .iter()
+            .filter(|e| entry_matches_filter(e, l.filter_mode, &l.session_filter, &l.search_query))
+            .collect();
+        if filtered.is_empty() {
+            self.logs.export_open = false;
+        }
 
+        self.bar(ui, snap, &view, &filtered);
+        ui.add_space(10.0);
+        if view.entries.is_empty() {
+            self.render_empty(ui, snap, &view);
+            return;
+        }
+
+        let pick = |seq: Option<usize>| {
+            seq.and_then(|s| filtered.iter().copied().find(|e| e.seq == s))
+                .or_else(|| filtered.first().copied())
+        };
+        let mut sel = pick(self.logs.selected_seq);
+        if !filtered.is_empty() && !ui.ctx().wants_keyboard_input() {
+            let d = ui.input_mut(|i| {
+                isize::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                    - isize::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+            });
+            if d != 0
+                && let Some(next) = step_selection(&filtered, sel.map(|e| e.seq), d)
+            {
+                (self.logs.selected_seq, self.logs.scroll_to_selected) = (Some(next), true);
+                sel = pick(self.logs.selected_seq);
+            }
+        }
+
+        let (avail, gap, lay) = (ui.available_size(), 10.0, Layout::top_down(Align::Min));
+        let tw = avail.x.max(400.0);
+        let lw = ((tw - gap) * 0.42).floor().max(240.0);
+        let (rw, h) = ((tw - gap - lw).max(280.0), avail.y.max(200.0));
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let (n, seq, sz) = (view.entries.len(), sel.map(|e| e.seq), |w| Vec2::new(w, h));
+            ui.allocate_ui_with_layout(sz(lw), lay, |ui| self.list(ui, &filtered, n, seq));
+            ui.allocate_ui_with_layout(sz(rw), lay, |ui| self.inspector(ui, sel));
+        });
+    }
+
+    fn bar(&mut self, ui: &mut Ui, s: &DaemonSnapshot, v: &LogsAsyncData, f: &[&AuditEntry]) {
         let is_busy = self.is_privileged_busy();
-        let (loading, requires_auth, entries, err) = self
-            .logs
-            .data
-            .lock()
-            .map(|d| {
-                (
-                    d.loading,
-                    d.requires_auth,
-                    d.entries.clone(),
-                    d.error.clone(),
-                )
-            })
-            .unwrap_or((false, false, Vec::new(), None));
-
+        let (sf, sq) = (&self.logs.session_filter, &self.logs.search_query);
+        let counts = compute_category_counts(&v.entries, sf, sq);
         section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                section_heading(ui, "Audit Log Inspector", None);
-                ui.add_space(12.0);
-                ui.label(RichText::new("Tail:").size(TYPE_META).color(INK_SECONDARY));
-                ui.add(
-                    egui::DragValue::new(&mut self.logs.limit)
-                        .range(20..=2000)
-                        .speed(10.0),
-                );
-                let load_label = if requires_auth && entries.is_empty() {
-                    "Authenticate & Load"
-                } else {
-                    "Refresh"
-                };
-                if secondary_button(ui, load_label, snap.online && !loading && !is_busy) {
-                    self.refresh_logs(ui.ctx().clone());
+            // Row 1: Search, Clear, Limit selector, Refresh/Load, Export toggle
+            ui.horizontal(|ui| {
+                let has_q = !self.logs.search_query.is_empty();
+                let base_rw = [306.0, 290.0][v.loaded_once as usize];
+                let rw = [base_rw, 316.0][v.loading as usize];
+                let sw = (ui.available_width() - rw - [0.0, 66.0][has_q as usize]).max(150.0);
+                let hint = "Search commands, rules, session IDs, UIDs...";
+                ui.add(line_edit(&mut self.logs.search_query, sw, CONTROL_HEIGHT).hint_text(hint));
+                if has_q && secondary_button(ui, "Clear", true) {
+                    self.logs.search_query.clear();
                 }
-                if loading {
+                let lim = &mut self.logs.limit;
+                egui::ComboBox::from_id_salt("audit_limit_combo")
+                    .width(108.0)
+                    .selected_text(format!("{lim} records"))
+                    .show_ui(ui, |ui| {
+                        for &p in &LOG_LIMIT_PRESETS {
+                            ui.selectable_value(lim, p, format!("{p} records"));
+                        }
+                    });
+                if v.loading {
                     ui.spinner();
                     if secondary_button(ui, "Cancel", true) {
                         self.auth.cancel();
                     }
-                }
-
-                if let Some(active_sid) = &snap.session_id {
-                    let filtering_active = self.logs.session_filter == *active_sid;
-                    let btn_label = if filtering_active {
-                        "Clear session filter"
-                    } else {
-                        "Filter active session"
-                    };
-                    if secondary_button(ui, btn_label, true) {
-                        if filtering_active {
-                            self.logs.session_filter.clear();
-                        } else {
-                            self.logs.session_filter = active_sid.clone();
-                        }
+                } else {
+                    let lbl = ["Load Logs", "Refresh"][v.loaded_once as usize];
+                    if secondary_button(ui, lbl, s.online && !is_busy) {
+                        self.refresh_logs(ui.ctx().clone());
                     }
+                }
+                let (open, can_exp) = (self.logs.export_open, !f.is_empty());
+                if chip_btn(ui, "Export...", open, can_exp, false).clicked() {
+                    self.logs.export_open = !open;
                 }
             });
 
+            // Row 2: Category chips, session filter chip, Reset filters
             ui.add_space(8.0);
+            let show_n = v.loaded_once || !v.entries.is_empty();
             ui.horizontal_wrapped(|ui| {
-                for mode in [
-                    LogFilterMode::All,
-                    LogFilterMode::Allowed,
-                    LogFilterMode::BlockedOrError,
-                    LogFilterMode::DangerOrBypass,
-                    LogFilterMode::SessionOrPolicy,
-                ] {
-                    let selected = self.logs.filter_mode == mode;
-                    if ui.selectable_label(selected, mode.label()).clicked() {
-                        self.logs.filter_mode = mode;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for m in LogFilterMode::ALL {
+                    let (n, base) = (counts[m as usize], m.label());
+                    let fmt = show_n.then(|| format!("{base} ({n})"));
+                    let lbl = fmt.as_deref().unwrap_or(base);
+                    if chip_btn(ui, lbl, self.logs.filter_mode == m, true, true).clicked() {
+                        self.logs.filter_mode = m;
                     }
+                }
+                let active_sid = s.session_id.as_deref();
+                let sf = self.logs.session_filter.trim().to_string();
+                let is_active = active_sid.is_some_and(|sid| sid == sf);
+                if let Some(sid) = active_sid {
+                    let lbl = ["Active session", "Active session  ×"][is_active as usize];
+                    let r = chip_btn(ui, lbl, is_active, true, true).on_hover_text(sid);
+                    if r.clicked() {
+                        self.logs.session_filter = if is_active { "".into() } else { sid.into() };
+                    }
+                }
+                if !sf.is_empty() && !is_active {
+                    let lbl = format!("Session: {}  ×", compact_id(&sf, 18));
+                    let r = chip_btn(ui, &lbl, true, true, true).on_hover_text(&sf);
+                    if r.clicked() {
+                        self.logs.session_filter.clear();
+                    }
+                }
+                let dirty = self.logs.filter_mode != LogFilterMode::All
+                    || !sf.is_empty()
+                    || !self.logs.search_query.trim().is_empty();
+                if dirty && compact_secondary_button(ui, "Reset filters", true) {
+                    self.logs.reset_filters();
                 }
             });
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Session:")
-                        .size(TYPE_META)
-                        .color(INK_SECONDARY),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut self.logs.session_filter)
-                        .desired_width(150.0)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("session id prefix"),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Search:")
-                        .size(TYPE_META)
-                        .color(INK_SECONDARY),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut self.logs.search_query)
-                        .desired_width(260.0)
-                        .hint_text("command, rule, uid..."),
-                );
-            });
-
-            if let Some(e) = err {
-                ui.add_space(6.0);
-                ui.label(RichText::new(e).color(STATUS_DANGER));
+            // Collapsible export bar
+            if self.logs.export_open {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(meta("Destination:", INK_SECONDARY));
+                    let pw = (ui.available_width() - 220.0).clamp(180.0, 420.0);
+                    let edit = line_edit(&mut self.logs.export_path, pw, CONTROL_HEIGHT_COMPACT);
+                    ui.add(edit.font(TextStyle::Monospace));
+                    let can_save = !f.is_empty() && !self.logs.export_path.trim().is_empty();
+                    let save = ui.add_enabled(can_save, compact_primary_button("Save JSONL"));
+                    if save.clicked() {
+                        let dest = Path::new(self.logs.export_path.trim());
+                        let (msg, err) = match export_filtered_jsonl(f, dest) {
+                            Ok(n) => (format!("Saved {n} records to {}", dest.display()), false),
+                            Err(e) => (e, true),
+                        };
+                        self.logs.export_feedback = Some(StatusNotice::new(msg, err));
+                    }
+                    if let Some(n) = self.logs.export_feedback.as_ref() {
+                        if let Some(rem) = n.remaining(Instant::now()) {
+                            ui.ctx().request_repaint_after(rem);
+                            ui.label(meta(&n.text, [STATUS_OK, STATUS_DANGER][n.is_err as usize]));
+                        } else {
+                            self.logs.export_feedback = None;
+                        }
+                    }
+                });
+            }
+            if !v.entries.is_empty()
+                && let Some(msg) = v.error.as_deref()
+            {
+                ui.add_space(4.0);
+                status_dot_label(ui, STATUS_DANGER, msg, STATUS_DANGER);
             }
         });
+    }
 
-        ui.add_space(8.0);
+    fn render_empty(&mut self, ui: &mut Ui, snap: &DaemonSnapshot, v: &LogsAsyncData) {
+        let is_busy = self.is_privileged_busy();
+        let can_load = snap.online && !v.loading && !is_busy;
+        let mut load = false;
+        pane_frame(ui, |ui, h| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((h * 0.24).clamp(24.0, 96.0));
+                ui.set_max_width(480.0);
+                let head = |ui: &mut Ui, t: &str| {
+                    ui.label(RichText::new(t).size(TYPE_HEADING).strong().color(INK_PRIMARY));
+                    ui.add_space(6.0);
+                };
+                let sub = |ui: &mut Ui, t: &str| {
+                    ui.label(body(t, INK_SECONDARY));
+                    ui.add_space(14.0);
+                };
+                if !snap.online {
+                    status_dot_label(ui, STATUS_DANGER, "Daemon unreachable", STATUS_DANGER);
+                    ui.add_space(6.0);
+                    sub(ui, "Start the daemon in System & Agents to inspect audit logs.");
+                    if secondary_button(ui, "Open System & Agents", true) {
+                        self.active_tab = ActiveTab::System;
+                    }
+                } else if v.loading && !v.requires_auth && !v.loaded_once {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    sub(ui, "Checking audit log access...");
+                } else if v.requires_auth && !v.loaded_once {
+                    head(ui, "Audit Logs Require Administrator Authorization");
+                    let msg = "Audit records are root-protected and are never loaded automatically on tab switch. Authenticate to fetch recent records.";
+                    sub(ui, msg);
+                    if v.loading {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        sub(ui, "Waiting for administrator authorization...");
+                        if secondary_button(ui, "Cancel", true) {
+                            self.auth.cancel();
+                        }
+                    } else {
+                        let btn = primary_button("Authenticate & Load Audit Logs");
+                        load = ui.add_enabled(snap.online && !is_busy, btn).clicked();
+                    }
+                    if let Some(msg) = v.error.as_deref() {
+                        ui.add_space(10.0);
+                        ui.label(meta(msg, STATUS_DANGER));
+                    }
+                } else if v.loaded_once {
+                    head(ui, "No audit events recorded yet.");
+                    let msg = "Sessions, guardrail updates, and privileged executions will appear here.";
+                    sub(ui, msg);
+                    load = secondary_button(ui, "Refresh", can_load);
+                } else {
+                    head(ui, "Unable to load audit logs");
+                    let err = v.error.as_deref().unwrap_or("Failed to query audit logs.");
+                    ui.label(meta(err, STATUS_DANGER));
+                    ui.add_space(14.0);
+                    load = ui.add_enabled(can_load, primary_button("Load Audit Logs")).clicked();
+                }
+            });
+        });
+        if load {
+            self.refresh_logs(ui.ctx().clone());
+        }
+    }
 
-        let filtered: Vec<&AuditEntry> = entries
-            .iter()
-            .filter(|e| {
-                entry_matches_filter(
-                    e,
-                    self.logs.filter_mode,
-                    &self.logs.session_filter,
-                    &self.logs.search_query,
-                )
-            })
-            .collect();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("{} of {} entries", filtered.len(), entries.len()))
-                    .size(TYPE_META)
-                    .color(INK_MUTED),
-            );
+    fn list(&mut self, ui: &mut Ui, f: &[&AuditEntry], n: usize, sel: Option<usize>) {
+        pane_frame(ui, |ui, _| {
+            ui.horizontal(|ui| {
+                let h = RichText::new("Events").size(TYPE_HEADING);
+                ui.label(h.strong().color(INK_PRIMARY));
+                ui.label(meta(format!("({} / {n})", f.len()), INK_MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(meta("↑/↓", INK_MUTED));
+                });
+            });
             ui.separator();
-            ui.label(
-                RichText::new("Export:")
-                    .size(TYPE_META)
-                    .color(INK_SECONDARY),
-            );
-            let export_w = (ui.available_width() - 135.0).clamp(160.0, 380.0);
-            ui.add(
-                TextEdit::singleline(&mut self.logs.export_path)
-                    .desired_width(export_w)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if secondary_button(ui, "Export JSONL", !filtered.is_empty()) {
-                let dest = Path::new(self.logs.export_path.trim());
-                match export_filtered_jsonl(&filtered, dest) {
-                    Ok(n) => {
-                        self.logs.export_feedback = Some(StatusNotice::new(
-                            format!("Wrote {n} records to {}", dest.display()),
-                            false,
-                        ));
+            let scroll_h = (ui.available_height() - 2.0).max(100.0);
+            if f.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((scroll_h * 0.25).clamp(16.0, 64.0));
+                    ui.label(body("No events match the current filters.", INK_SECONDARY));
+                    ui.add_space(10.0);
+                    if compact_secondary_button(ui, "Reset filters", true) {
+                        self.logs.reset_filters();
                     }
-                    Err(e) => {
-                        self.logs.export_feedback = Some(StatusNotice::new(e, true));
+                });
+                self.logs.scroll_to_selected = false;
+                return;
+            }
+            let last = f.len().saturating_sub(1);
+            vscroll("audit_entries_scroll", scroll_h).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (idx, entry) in f.iter().enumerate() {
+                    let is_sel = sel == Some(entry.seq);
+                    let resp = render_event_row(ui, entry, is_sel, idx < last);
+                    if is_sel && self.logs.scroll_to_selected {
+                        resp.scroll_to_me(None);
+                        self.logs.scroll_to_selected = false;
+                    }
+                    if resp.clicked() {
+                        self.logs.selected_seq = Some(entry.seq);
                     }
                 }
-            }
-            let now = Instant::now();
-            if let Some(notice) = self.logs.export_feedback.as_ref() {
-                if let Some(rem) = notice.remaining(now) {
-                    ui.ctx().request_repaint_after(rem);
-                    ui.label(
-                        RichText::new(&notice.text)
-                            .size(TYPE_META)
-                            .color(if notice.is_err {
-                                STATUS_DANGER
-                            } else {
-                                INK_SECONDARY
-                            }),
-                    );
-                } else {
-                    self.logs.export_feedback = None;
-                }
-            }
+            });
+            self.logs.scroll_to_selected = false;
         });
+    }
 
-        ui.add_space(8.0);
-
-        let selected_entry = self
-            .logs
-            .selected_seq
-            .and_then(|seq| filtered.iter().copied().find(|e| e.seq == seq))
-            .or_else(|| filtered.first().copied());
-        let pane_scroll_h = (ui.available_height() - 42.0).max(150.0);
-
-        ui.columns(2, |cols| {
-            section_frame().show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Events").strong().color(INK_PRIMARY));
-                ui.add_space(6.0);
-                ScrollArea::vertical()
-                    .id_salt("audit_entries_scroll")
-                    .max_height(pane_scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if filtered.is_empty() {
-                            ui.label(
-                                RichText::new("No entries match the current filter.")
-                                    .color(INK_MUTED),
-                            );
-                        }
-                        for (idx, entry) in filtered.iter().enumerate() {
-                            if idx > 0 {
-                                ui.separator();
-                            }
-                            let is_sel = selected_entry.is_some_and(|s| s.seq == entry.seq);
-                            let sev_col = if is_sel
-                                && matches!(entry.severity, Severity::Info | Severity::Neutral)
-                            {
-                                INK_ON_SELECTION
-                            } else {
-                                severity_ink(entry.severity)
-                            };
-                            let meta_col = if is_sel { INK_ON_SELECTION } else { INK_MUTED };
-                            let badge_col = if is_sel {
-                                INK_ON_SELECTION
-                            } else {
-                                INK_SECONDARY
-                            };
-                            let row_fill = if is_sel {
-                                ACCENT_SELECTION_BG
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            };
-                            let resp = Frame::NONE
-                                .fill(row_fill)
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.time_short)
-                                                .monospace()
-                                                .size(TYPE_META)
-                                                .color(meta_col),
-                                        );
-                                        ui.label(
-                                            RichText::new(&entry.event_type)
-                                                .size(TYPE_META)
-                                                .strong()
-                                                .color(sev_col),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(&entry.status_badge)
-                                                        .monospace()
-                                                        .size(TYPE_META)
-                                                        .color(badge_col),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if !entry.command.is_empty() {
-                                        let preview: String =
-                                            entry.command.chars().take(72).collect();
-                                        ui.label(
-                                            RichText::new(preview)
-                                                .monospace()
-                                                .size(TYPE_META)
-                                                .color(INK_PRIMARY),
-                                        );
-                                    }
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.hovered() && !is_sel {
-                                ui.painter().rect_stroke(
-                                    resp.rect,
-                                    CornerRadius::same(4),
-                                    egui::Stroke::new(1.0_f32, SURFACE_HOVER),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            if resp.clicked() {
-                                self.logs.selected_seq = Some(entry.seq);
-                            }
-                        }
+    fn inspector(&mut self, ui: &mut Ui, entry: Option<&AuditEntry>) {
+        pane_frame(ui, |ui, h| {
+            let Some(entry) = entry else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((h * 0.3).clamp(20.0, 72.0));
+                    ui.label(body(
+                        "Select an audit event to inspect its details.",
+                        INK_MUTED,
+                    ));
+                });
+                return;
+            };
+            let (dot_col, badge_col) = severity_colors(entry.severity);
+            ui.horizontal(|ui| {
+                paint_dot(ui, dot_col, 4.0);
+                let t = RichText::new(&entry.event_type).size(TYPE_HEADING);
+                ui.label(t.strong().color(INK_PRIMARY));
+                if entry.status_badge != "-" {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(&entry.status_badge, badge_col).strong());
                     });
-            });
-
-            section_frame().show(&mut cols[1], |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Selected Record").strong().color(INK_PRIMARY));
-                ui.add_space(6.0);
-                if let Some(entry) = selected_entry {
-                    render_entry_detail(ui, entry, pane_scroll_h);
-                } else {
-                    ui.label(RichText::new("Select an audit event to inspect.").color(INK_MUTED));
                 }
             });
+            ui.label(mono(
+                json_str(entry, "timestamp").unwrap_or(&entry.time_short),
+                INK_MUTED,
+            ));
+            ui.add_space(6.0);
+
+            let mut notice = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(sid) = json_str(entry, "session_id") {
+                    let same = self.logs.session_filter.trim() == sid;
+                    let lbl = ["Filter session", "Clear session filter"][same as usize];
+                    if compact_secondary_button(ui, lbl, true) {
+                        self.logs.session_filter = if same { String::new() } else { sid.into() };
+                    }
+                }
+                if !entry.command.is_empty() && compact_secondary_button(ui, "Copy command", true) {
+                    ui.ctx().copy_text(entry.command.clone());
+                    notice = Some("Copied command to clipboard.");
+                }
+                if compact_secondary_button(ui, "Copy JSON", true) {
+                    ui.ctx().copy_text(pretty_json(entry));
+                    notice = Some("Copied audit record JSON to clipboard.");
+                }
+            });
+            if let (Some(msg), Ok(mut fb)) = (notice, self.feedback.lock()) {
+                fb.set_notice(msg, false);
+            }
+            ui.separator();
+            render_detail_body(ui, entry, (ui.available_height() - 2.0).max(100.0));
         });
     }
 
     pub(crate) fn probe_logs_unprivileged(&mut self, ctx: egui::Context) {
         let data = Arc::clone(&self.logs.data);
-        if let Ok(mut guard) = data.lock() {
-            if guard.loading {
+        if let Ok(mut g) = data.lock() {
+            if g.loading {
                 return;
             }
-            guard.loading = true;
-            guard.error = None;
+            (g.loading, g.error) = (true, None);
         }
-        let socket = self.socket.clone();
-        let limit = self.logs.limit;
+        let (socket, limit) = (self.socket.clone(), self.logs.limit);
         std::thread::spawn(move || {
-            let mut params = Map::new();
-            params.insert("limit".into(), json!(limit));
-            let res = crate::rpc::rpc(&socket, "logs", params, Duration::from_secs(5));
-            if let Ok(mut guard) = data.lock() {
-                guard.loading = false;
-                match res {
-                    Ok(resp) if resp.get("error").is_none() => {
-                        let lines: Vec<String> = resp["result"]["lines"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        guard.entries = parse_entries(lines);
-                        guard.loaded_once = true;
-                        guard.requires_auth = false;
-                    }
-                    Ok(resp) if resp["error"]["code"].as_i64() == Some(-32003) => {
-                        // Do not auto-spawn pkexec on tab switch; wait for explicit user click.
-                        guard.requires_auth = true;
-                    }
-                    Ok(resp) => {
-                        guard.error = Some(
-                            resp["error"]["message"]
-                                .as_str()
-                                .unwrap_or("Failed to query logs")
-                                .to_string(),
-                        );
-                    }
-                    Err(e) => {
-                        guard.error = Some(format!("Cannot reach daemon for logs: {e}"));
-                    }
-                }
+            let res = query_logs_rpc(&socket, limit, Duration::from_secs(5));
+            if let Ok(mut g) = data.lock() {
+                g.finish(res);
             }
             ctx.request_repaint();
         });
     }
 
     pub(crate) fn refresh_logs(&mut self, ctx: egui::Context) {
-        let data = Arc::clone(&self.logs.data);
-        let fb = Arc::clone(&self.feedback);
-        if let Ok(guard) = data.lock()
-            && guard.loading
-        {
+        let (data, fb) = (Arc::clone(&self.logs.data), Arc::clone(&self.feedback));
+        if data.lock().is_ok_and(|g| g.loading) {
             return;
         }
-        if let Ok(mut guard) = fb.lock()
-            && !guard.try_begin_privileged("Loading audit logs (administrator authorization)...")
-        {
+        let msg = "Loading audit logs (administrator authorization)...";
+        if fb.lock().is_ok_and(|mut g| !g.try_begin_privileged(msg)) {
             return;
         }
-        if let Ok(mut guard) = data.lock() {
-            guard.loading = true;
-            guard.error = None;
+        if let Ok(mut g) = data.lock() {
+            (g.loading, g.error) = (true, None);
         }
         ctx.request_repaint();
 
-        let socket = self.socket.clone();
-        let auth = self.auth.clone();
-        let limit = self.logs.limit;
-
+        let (socket, auth, limit) = (self.socket.clone(), self.auth.clone(), self.logs.limit);
         std::thread::spawn(move || {
-            let mut params = Map::new();
-            params.insert("limit".into(), json!(limit));
-            let lines_res: Result<Vec<String>, String> =
-                match crate::rpc::rpc(&socket, "logs", params, Duration::from_secs(8)) {
-                    Ok(resp) if resp.get("error").is_none() => {
-                        let vec = resp["result"]["lines"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Ok(vec)
-                    }
-                    Ok(resp) if resp["error"]["code"].as_i64() == Some(-32003) => run_root_cli(
-                        &auth,
-                        &socket,
-                        &[
-                            "log".into(),
-                            "--json".into(),
-                            "--limit".into(),
-                            limit.to_string(),
-                        ],
-                    )
-                    .map(|out| {
-                        out.lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    }),
-                    Ok(resp) => Err(resp["error"]["message"]
-                        .as_str()
-                        .unwrap_or("Failed to query logs")
-                        .to_string()),
-                    Err(e) => Err(format!("Cannot reach daemon for logs: {e}")),
-                };
-
-            let status_notice = match &lines_res {
-                Ok(lines) => Some((format!("Loaded {} audit records.", lines.len()), false)),
+            let lim = limit.to_string();
+            let args = ["log", "--json", "--limit", &lim].map(String::from);
+            let res = match query_logs_rpc(&socket, limit, Duration::from_secs(8)) {
+                Ok(Some(l)) => Ok(l),
+                Ok(None) => run_root_cli(&auth, &socket, &args).map(|o| {
+                    o.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(Into::into)
+                        .collect()
+                }),
+                Err(e) => Err(e),
+            };
+            let notice = match &res {
+                Ok(l) => Some((format!("Loaded {} audit records.", l.len()), false)),
                 Err(e) => Some((e.clone(), true)),
             };
-            if let Ok(mut guard) = data.lock() {
-                guard.loading = false;
-                match lines_res {
-                    Ok(lines) => {
-                        guard.entries = parse_entries(lines);
-                        guard.loaded_once = true;
-                        guard.requires_auth = false;
-                    }
-                    Err(e) => {
-                        guard.error = Some(e);
-                    }
-                }
+            if let Ok(mut g) = data.lock() {
+                g.finish(res.map(Some));
             }
-            if let Ok(mut guard) = fb.lock() {
-                guard.finish_privileged(status_notice);
+            if let Ok(mut g) = fb.lock() {
+                g.finish_privileged(notice);
             }
             ctx.request_repaint();
         });
     }
 }
 
-fn severity_ink(sev: Severity) -> egui::Color32 {
-    match sev {
-        Severity::Danger => STATUS_DANGER,
-        Severity::Warning => STATUS_WARN,
-        Severity::Success => INK_PRIMARY,
-        Severity::Info | Severity::Neutral => INK_SECONDARY,
-    }
-}
-
-fn render_entry_detail(ui: &mut egui::Ui, entry: &AuditEntry, max_h: f32) {
+fn vscroll(id: impl std::hash::Hash, max_h: f32) -> ScrollArea {
     ScrollArea::vertical()
-        .id_salt("audit_detail_scroll")
+        .id_salt(id)
         .max_height(max_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if let Some(val) = &entry.parsed {
-                egui::Grid::new("audit_kv_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 4.0])
-                    .show(ui, |ui| {
-                        for (label, key, is_mono) in [
-                            ("Timestamp", "timestamp", true),
-                            ("Event", "event_type", true),
-                            ("Session ID", "session_id", true),
-                            ("Decision", "decision", false),
-                            ("Rule", "rule", true),
-                            ("Category", "category", true),
-                            ("Reason", "reason", false),
-                            ("Workdir", "workdir", true),
-                        ] {
-                            if let Some(s) = val[key].as_str().filter(|s| !s.is_empty()) {
-                                ui.label(RichText::new(label).size(TYPE_META).color(INK_MUTED));
-                                let txt = RichText::new(s).size(TYPE_META).color(INK_PRIMARY);
-                                if is_mono {
-                                    ui.label(txt.monospace());
-                                } else {
-                                    ui.label(txt);
-                                }
-                                ui.end_row();
-                            }
-                        }
-                        ui.label(RichText::new("Caller").size(TYPE_META).color(INK_MUTED));
-                        ui.label(
-                            RichText::new(&entry.uid_pid)
-                                .monospace()
-                                .size(TYPE_META)
-                                .color(INK_PRIMARY),
-                        );
-                        ui.end_row();
+}
 
-                        if let Some(code) = val["exit_code"].as_i64() {
-                            ui.label(RichText::new("Exit code").size(TYPE_META).color(INK_MUTED));
-                            ui.label(
-                                RichText::new(code.to_string())
-                                    .monospace()
-                                    .size(TYPE_META)
-                                    .color(if code == 0 {
-                                        INK_PRIMARY
-                                    } else {
-                                        STATUS_DANGER
-                                    }),
-                            );
-                            ui.end_row();
-                        }
-                        if let Some(ms) = val["duration_ms"].as_f64() {
-                            let dur_txt = if ms.fract().abs() < 0.005 {
-                                format!("{ms:.0} ms")
-                            } else {
-                                format!("{ms:.2} ms")
-                            };
-                            ui.label(RichText::new("Duration").size(TYPE_META).color(INK_MUTED));
-                            ui.label(
-                                RichText::new(dur_txt)
-                                    .monospace()
-                                    .size(TYPE_META)
-                                    .color(INK_PRIMARY),
-                            );
-                            ui.end_row();
-                        }
-                        if val["danger_mode"].as_bool() == Some(true) {
-                            ui.label(RichText::new("Policy").size(TYPE_META).color(INK_MUTED));
-                            ui.label(
-                                RichText::new("Dangerous Mode")
-                                    .size(TYPE_META)
-                                    .color(STATUS_DANGER),
-                            );
-                            ui.end_row();
-                        } else if let Some(arr) = val["disabled_categories"]
-                            .as_array()
-                            .filter(|a| !a.is_empty())
-                        {
-                            let cats: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                            ui.label(RichText::new("Bypassed").size(TYPE_META).color(INK_MUTED));
-                            ui.label(
-                                RichText::new(cats.join(", "))
-                                    .monospace()
-                                    .size(TYPE_META)
-                                    .color(STATUS_WARN),
-                            );
-                            ui.end_row();
-                        }
-                    });
+fn pane_frame(ui: &mut Ui, body: impl FnOnce(&mut Ui, f32)) {
+    let a = ui.available_size();
+    section_frame().show(ui, |ui| {
+        let (w, h) = ((a.x - 32.0).max(180.0), (a.y - 28.0).max(160.0));
+        ui.set_min_size(Vec2::new(w, h));
+        ui.set_max_width(w);
+        body(ui, h);
+    });
+}
 
-                if !entry.command.is_empty() {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Command")
-                                .size(TYPE_META)
-                                .color(INK_SECONDARY),
-                        );
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(entry.command.clone());
-                        }
-                    });
-                    let mut cmd_ref = entry.command.as_str();
-                    ui.add(
-                        TextEdit::multiline(&mut cmd_ref)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                }
+fn line_edit(s: &mut String, w: f32, h: f32) -> TextEdit<'_> {
+    TextEdit::singleline(s)
+        .desired_width(w)
+        .min_size(Vec2::new(w, h))
+        .vertical_align(Align::Center)
+}
 
-                ui.add_space(6.0);
-                ui.collapsing("Raw JSON", |ui| {
-                    let pretty =
-                        serde_json::to_string_pretty(val).unwrap_or_else(|_| entry.raw.clone());
-                    let mut raw_ref = pretty.as_str();
-                    ui.add(
-                        TextEdit::multiline(&mut raw_ref)
-                            .desired_rows(8)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                });
-            } else {
-                let mut raw_ref = entry.raw.as_str();
-                ui.add(
-                    TextEdit::multiline(&mut raw_ref)
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace),
-                );
-            }
+fn chip_btn(ui: &mut Ui, lbl: &str, on: bool, en: bool, compact: bool) -> egui::Response {
+    let (fill, stroke, col) = if on {
+        (ACCENT_SELECTION_BG, ACCENT, INK_ON_SELECTION)
+    } else {
+        (SURFACE_SUBTLE, BORDER_HAIRLINE, INK_PRIMARY)
+    };
+    let (sz, h) = [
+        (TYPE_BODY, CONTROL_HEIGHT),
+        (TYPE_META, CONTROL_HEIGHT_COMPACT),
+    ][compact as usize];
+    let rt = RichText::new(lbl).size(sz).color(col);
+    let btn = egui::Button::new(if on { rt.strong() } else { rt })
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(Vec2::new(0.0, h));
+    ui.add_enabled(en, btn)
+}
+
+fn render_event_row(ui: &mut Ui, e: &AuditEntry, sel: bool, divider: bool) -> egui::Response {
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let frame = Frame::NONE.inner_margin(Margin::symmetric(8, 6));
+    let inner = frame.show(ui, |ui| {
+        let rw = ui.available_width();
+        ui.set_width(rw);
+        ui.style_mut().interaction.selectable_labels = false;
+        let (dot_c, sev_b) = severity_colors(e.severity);
+        let (tc, bc, ttl_c) = if sel {
+            (INK_ON_SELECTION, INK_ON_SELECTION, INK_ON_ACCENT)
+        } else {
+            (INK_MUTED, sev_b, INK_PRIMARY)
+        };
+        let font = FontId::new(TYPE_META, FontFamily::Monospace);
+        let badge = (e.status_badge != "-").then(|| {
+            ui.painter()
+                .layout_no_wrap(e.status_badge.clone(), font, bc)
         });
+        let bw = badge.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+        let line = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_max_width((rw - bw).max(96.0));
+            ui.label(mono(short_clock_time(e), tc));
+            paint_dot(ui, dot_c, 3.0);
+            let lbl = egui::Label::new(meta(&e.event_type, ttl_c).strong());
+            ui.add(lbl.truncate().selectable(false));
+        });
+        if let Some(g) = badge {
+            let (r, gs) = (line.response.rect, g.size());
+            let pos = egui::pos2(r.left() + rw - gs.x, r.center().y - gs.y * 0.5);
+            ui.painter().galley(pos, g, bc);
+        }
+        if let Some(prev) = entry_preview_line(e) {
+            let base_p = [INK_MUTED, INK_SECONDARY][!e.command.is_empty() as usize];
+            let lbl = egui::Label::new(mono(prev, [base_p, INK_ON_SELECTION][sel as usize]));
+            ui.add(lbl.truncate().selectable(false));
+        }
+    });
+    let r = inner.response.rect;
+    let resp = ui
+        .interact(r, ui.id().with(("log_row", e.seq)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (p, rad) = (ui.painter(), CornerRadius::same(4));
+    if sel {
+        p.set(bg_idx, Shape::rect_filled(r, rad, ACCENT_SELECTION_BG));
+        p.rect_stroke(r, rad, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+    } else if resp.hovered() {
+        p.set(bg_idx, Shape::rect_filled(r, rad, SURFACE_HOVER));
+    } else if divider {
+        p.hline(
+            r.left() + 8.0..=r.right() - 8.0,
+            r.bottom(),
+            Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        );
+    }
+    resp
+}
+
+fn render_detail_body(ui: &mut Ui, entry: &AuditEntry, max_h: f32) {
+    vscroll("audit_detail_scroll", max_h).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let Some(val) = &entry.parsed else {
+            ui.label(meta("Raw record", INK_SECONDARY).strong());
+            ui.add_space(4.0);
+            return code_box(ui, &entry.raw, 6);
+        };
+        let grid = egui::Grid::new("audit_kv_grid").num_columns(2);
+        grid.min_col_width(110.0)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                let kv = |ui: &mut Ui, l: &str, v: &str, m: bool, c: Color32| {
+                    ui.label(meta(l, INK_MUTED));
+                    ui.add(egui::Label::new(if m { mono(v, c) } else { meta(v, c) }).wrap());
+                    ui.end_row();
+                };
+                for (l, k, m) in [
+                    ("Session ID", "session_id", true),
+                    ("Decision", "decision", false),
+                    ("Rule", "rule", true),
+                    ("Category", "category", true),
+                    ("Reason", "reason", false),
+                    ("Workdir", "workdir", true),
+                ] {
+                    if let Some(s) = json_str(entry, k) {
+                        let c = match (k, s) {
+                            ("decision", "BLOCKED" | "DENIED") => STATUS_DANGER,
+                            ("decision", "ALLOWED") => STATUS_OK,
+                            _ => INK_PRIMARY,
+                        };
+                        kv(ui, l, s, m, c);
+                    }
+                }
+                let mut caller = entry.uid_pid.clone();
+                if let Some(c) = json_str(entry, "comm").filter(|c| *c != "[unknown]") {
+                    caller.push_str(&format!(" ({c})"));
+                }
+                kv(ui, "Caller UID / PID", &caller, true, INK_PRIMARY);
+                if let Some(c) = val["exit_code"].as_i64() {
+                    let col = [STATUS_DANGER, STATUS_OK][(c == 0) as usize];
+                    kv(ui, "Exit code", &c.to_string(), true, col);
+                }
+                if let Some(ms) = val["duration_ms"].as_f64() {
+                    let d = format!("{ms:.*} ms", if ms.fract().abs() < 0.005 { 0 } else { 2 });
+                    kv(ui, "Duration", &d, true, INK_PRIMARY);
+                }
+                let raw_cats = val["disabled_categories"].as_array().into_iter().flatten();
+                let cats: Vec<_> = raw_cats.filter_map(Value::as_str).collect();
+                if val["danger_mode"].as_bool() == Some(true) {
+                    let msg = "Dangerous Mode (all guardrails skipped)";
+                    kv(ui, "Guardrail policy", msg, false, STATUS_DANGER);
+                } else if !cats.is_empty() {
+                    kv(ui, "Bypassed", &cats.join(", "), true, STATUS_WARN);
+                } else if matches!(entry.event_type.as_str(), "ARM" | "GUARDRAILS_UPDATED") {
+                    kv(ui, "Guardrail policy", "Full Protection", false, STATUS_OK);
+                }
+            });
+        if !entry.command.is_empty() {
+            ui.add_space(12.0);
+            ui.label(meta("Command", INK_SECONDARY).strong());
+            ui.add_space(4.0);
+            let a = ScrollArea::vertical().id_salt(("audit_cmd_scroll", entry.seq));
+            a.max_height(130.0)
+                .show(ui, |ui| code_box(ui, &entry.command, 2));
+        }
+        ui.add_space(10.0);
+        let hdr = egui::CollapsingHeader::new(meta("Raw JSON", INK_SECONDARY));
+        hdr.id_salt("audit_raw_json_collapse")
+            .show(ui, |ui| code_box(ui, &pretty_json(entry), 8));
+    });
+}
+
+fn code_box(ui: &mut Ui, mut s: &str, rows: usize) {
+    let e = TextEdit::multiline(&mut s)
+        .desired_rows(rows)
+        .desired_width(f32::INFINITY);
+    ui.add(e.font(TextStyle::Monospace));
+}
+fn pretty_json(e: &AuditEntry) -> String {
+    e.parsed
+        .as_ref()
+        .and_then(|v| serde_json::to_string_pretty(v).ok())
+        .unwrap_or_else(|| e.raw.clone())
+}
+fn body(t: &str, c: Color32) -> RichText {
+    RichText::new(t).size(TYPE_BODY).color(c)
+}
+fn meta(t: impl Into<String>, c: Color32) -> RichText {
+    RichText::new(t).size(TYPE_META).color(c)
+}
+fn mono(t: impl Into<String>, c: Color32) -> RichText {
+    meta(t, c).monospace()
+}
+fn paint_dot(ui: &mut Ui, color: Color32, r: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(r * 2.0 + 2.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), r, color);
+}
+fn severity_colors(sev: Severity) -> (Color32, Color32) {
+    match sev {
+        Severity::Danger => (STATUS_DANGER, STATUS_DANGER),
+        Severity::Warning => (STATUS_WARN, STATUS_WARN),
+        Severity::Success => (STATUS_OK, STATUS_OK),
+        Severity::Info => (ACCENT, INK_SECONDARY),
+        Severity::Neutral => (INK_MUTED, INK_SECONDARY),
+    }
+}
+fn json_str<'a>(e: &'a AuditEntry, k: &str) -> Option<&'a str> {
+    e.parsed.as_ref()?[k].as_str().filter(|s| !s.is_empty())
+}
+fn short_clock_time(e: &AuditEntry) -> &str {
+    let t = e.time_short.split_once(' ').map(|(_, c)| c);
+    t.filter(|c| !c.is_empty()).unwrap_or(&e.time_short)
+}
+fn entry_preview_line(e: &AuditEntry) -> Option<String> {
+    let cmd = e.command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !cmd.is_empty() {
+        return Some(cmd);
+    }
+    json_str(e, "reason")
+        .map(str::to_string)
+        .or_else(|| json_str(e, "rule").map(|r| format!("rule: {r}")))
+        .or_else(|| json_str(e, "session_id").map(|sid| format!("session {sid}")))
+}
+fn compact_id(raw: &str, max: usize) -> String {
+    if raw.chars().count() <= max || max < 8 {
+        return raw.to_string();
+    }
+    format!("{}…", raw.chars().take(max - 1).collect::<String>())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit_view::parse_single_entry;
+
+    fn sample_entries() -> Vec<AuditEntry> {
+        parse_entries(vec![
+            r#"{"timestamp":"2026-12-01T10:00:00Z","event_type":"ARM","session_id":"sess-alpha","duration_seconds":900,"uid":1000,"pid":101}"#.into(),
+            r#"{"timestamp":"2026-12-01T10:01:00Z","event_type":"EXEC_RESULT","session_id":"sess-alpha","exit_code":0,"command":"systemctl status sshd","uid":1000,"pid":102}"#.into(),
+            r#"{"timestamp":"2026-12-01T10:02:00Z","event_type":"GUARDRAIL_BLOCKED","session_id":"sess-alpha","decision":"BLOCKED","rule":"destructive_rm","command":"rm -rf /","uid":1000,"pid":103}"#.into(),
+            r#"{"timestamp":"2026-12-01T10:03:00Z","event_type":"EXEC_RESULT","session_id":"sess-beta","exit_code":0,"danger_mode":true,"command":"id","uid":1000,"pid":104}"#.into(),
+            r#"{"timestamp":"2026-12-01T10:04:00Z","event_type":"TIMEOUT_LOCK","session_id":"sess-beta","reason":"TIMEOUT_EXPIRED","uid":0,"pid":1}"#.into(),
+        ])
+    }
 
     #[test]
-    fn log_filters_match_severity_danger_and_session_id_and_export_jsonl() {
-        let e1 = parse_single_entry(
-            r#"{"timestamp":"2026-12-01T10:00:00Z","event_type":"GUARDRAIL_BLOCKED","session_id":"sess-alpha","decision":"BLOCKED","command":"rm -rf /"}"#
-                .to_string(),
-        );
-        let e2 = parse_single_entry(
-            r#"{"timestamp":"2026-12-01T10:01:00Z","event_type":"EXEC_RESULT","session_id":"sess-beta","exit_code":0,"danger_mode":true,"command":"id"}"#
-                .to_string(),
-        );
-        assert!(entry_matches_filter(
-            &e1,
-            LogFilterMode::BlockedOrError,
-            "alpha",
-            "rm -rf"
-        ));
-        assert!(!entry_matches_filter(
-            &e1,
-            LogFilterMode::BlockedOrError,
-            "beta",
-            ""
-        ));
-        assert!(entry_matches_filter(
-            &e2,
-            LogFilterMode::DangerOrBypass,
-            "",
-            ""
-        ));
+    fn category_filtering_counts_and_export_jsonl() {
+        use LogFilterMode::*;
+        let mut e = sample_entries();
+        let extra = parse_entries(vec![
+            r#"{"timestamp":"2026-12-01T10:05:00Z","event_type":"GUARDRAILS_UPDATED","session_id":"sess-beta","disabled_categories":["package_manager"],"uid":1000,"pid":105}"#.into(),
+            "unparsed raw line".into(),
+        ]);
+        let (cnt, m) = (compute_category_counts, entry_matches_filter);
+        assert_eq!(cnt(&e, "", ""), [5, 2, 1, 1, 2]);
+        assert_eq!(cnt(&e, "sess-alpha", ""), [3, 1, 1, 0, 1]);
+        assert_eq!(cnt(&e, "", "SYSTEMCTL"), [1, 1, 0, 0, 0]);
+        assert!(m(&e[2], BlockedOrError, "alpha", "rm -rf"));
+        assert!(!m(&e[2], BlockedOrError, "beta", ""));
+        assert!(m(&e[1], DangerOrBypass, "", ""));
+        assert!(m(&e[0], SessionOrPolicy, "beta", ""));
+        assert!(m(&extra[1], DangerOrBypass, "beta", "package_manager"));
+        assert!(m(&extra[1], SessionOrPolicy, "beta", ""));
+        assert_eq!(pretty_json(&extra[0]), "unparsed raw line");
+        assert!(pretty_json(&e[0]).contains('\n'));
+        e.extend(extra);
 
-        let e3 = parse_single_entry(
-            r#"{"timestamp":"2026-12-01T10:02:00Z","event_type":"TIMEOUT_LOCK","session_id":"sess-beta","reason":"TIMEOUT_EXPIRED"}"#
-                .to_string(),
-        );
-        assert!(entry_matches_filter(
-            &e3,
-            LogFilterMode::SessionOrPolicy,
-            "beta",
-            ""
-        ));
-
-        let tmp =
-            std::env::temp_dir().join(format!("arr-log-export-{}.jsonl", uuid::Uuid::new_v4()));
-        let refs = vec![&e1, &e2];
-        let count = export_filtered_jsonl(&refs, &tmp).unwrap();
-        assert_eq!(count, 2);
-        let written = std::fs::read_to_string(&tmp).unwrap();
-        assert_eq!(written.lines().count(), 2);
+        let tmp = std::env::temp_dir().join(format!("arr-log-{}.jsonl", uuid::Uuid::new_v4()));
+        assert_eq!(export_filtered_jsonl(&[&e[2], &e[1]], &tmp).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap().lines().count(), 2);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn step_selection_navigates_clamps_and_handles_edges() {
+        let entries = sample_entries();
+        let f: Vec<&AuditEntry> = entries.iter().collect();
+        let (a, b, z) = (f[0].seq, f[1].seq, f[f.len() - 1].seq);
+        assert_eq!(step_selection(&[], None, 1), None);
+        assert_eq!(step_selection(&f, None, 1), Some(a));
+        assert_eq!(step_selection(&f, None, -1), Some(z));
+        assert_eq!(step_selection(&f, Some(a), -1), Some(a));
+        assert_eq!(step_selection(&f, Some(a), 1), Some(b));
+        assert_eq!(step_selection(&f, Some(f[2].seq), -1), Some(b));
+        assert_eq!(step_selection(&f, Some(z), 1), Some(z));
+        assert_eq!(step_selection(&f, Some(999), 1), Some(a));
+    }
+
+    #[test]
+    fn clock_preview_and_id_helpers_format_records() {
+        let (e, prev) = (sample_entries(), entry_preview_line);
+        assert_eq!(short_clock_time(&e[0]), "10:04:00");
+        assert_eq!(prev(&e[0]).as_deref(), Some("TIMEOUT_EXPIRED"));
+        assert_eq!(prev(&e[2]).as_deref(), Some("rm -rf /"));
+        assert_eq!(prev(&e[4]).as_deref(), Some("session sess-alpha"));
+        assert_eq!(compact_id("arm_1796583823_e02a9b", 12), "arm_1796583…");
     }
 }
