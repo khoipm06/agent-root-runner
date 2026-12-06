@@ -12,12 +12,14 @@ use serde_json::json;
 use signal_hook::consts::SIGTERM;
 
 use super::lock::{
-    ValidatedProcHandle, dir_is_owned_safe_for_uid, is_lock_held, is_tray_running_for_uid,
+    ValidatedProcHandle, dir_is_owned_safe_for_uid, is_tray_running_for_uid,
     parse_lock_pid_and_ready, parse_tray_cmdline, proc_entry_is_tray_for_uid,
-    scan_proc_for_tray_pids_at, tray_lock_path_for_uid,
+    read_held_lock_contents, scan_proc_for_tray_pids_at, tray_lock_path_for_uid,
 };
 #[cfg(test)]
-use super::lock::{is_tray_cmdline, try_acquire_tray_lock_at};
+use super::lock::{
+    ensure_private_dir_at_for_uid, is_lock_held, is_tray_cmdline, try_acquire_tray_lock_at,
+};
 use crate::installer::{BIN_PATH, resolve_executable_path};
 
 const DESKTOP_ENV_ALLOWLIST: &[&str] = &[
@@ -109,11 +111,8 @@ pub(crate) fn resolve_tray_pid_at(
     uid: u32,
     self_pid: i32,
 ) -> Option<i32> {
-    if !is_lock_held(lock_path) {
-        return None;
-    }
-    if let Ok(txt) = fs::read_to_string(lock_path)
-        && let (Some(pid), _) = parse_lock_pid_and_ready(&txt)
+    let txt = read_held_lock_contents(lock_path)?;
+    if let (Some(pid), _) = parse_lock_pid_and_ready(&txt)
         && proc_entry_is_tray_for_uid(proc_root, pid, uid, self_pid)
     {
         return Some(pid);
@@ -129,10 +128,7 @@ pub(crate) fn resolve_ready_tray_pid_at(
     uid: u32,
     self_pid: i32,
 ) -> Option<i32> {
-    if !is_lock_held(lock_path) {
-        return None;
-    }
-    let txt = fs::read_to_string(lock_path).ok()?;
+    let txt = read_held_lock_contents(lock_path)?;
     let (Some(pid), true) = parse_lock_pid_and_ready(&txt) else {
         return None;
     };
@@ -298,15 +294,31 @@ pub(crate) fn resolve_captured_socket_arg(arg: OsString, cwd: Option<&Path>) -> 
     }
 }
 
+pub(crate) fn resolve_captured_env_sockets(
+    env: Vec<(String, String)>,
+    cwd: Option<&Path>,
+) -> Vec<(String, String)> {
+    env.into_iter()
+        .map(|(k, v)| {
+            if k == "AGENT_ROOT_RUNNER_SOCKET" {
+                let resolved = resolve_captured_socket_arg(OsString::from(v), cwd);
+                (k, resolved.to_string_lossy().into_owned())
+            } else {
+                (k, v)
+            }
+        })
+        .collect()
+}
+
 pub fn capture_tray_restart_context_for_uid(uid: u32) -> TrayRestartContext {
     let pid = tray_running_pid(uid).or_else(|| find_tray_pids_for_uid(uid).into_iter().next());
     let Some(pid) = pid else {
         return TrayRestartContext::default();
     };
-    let env = fs::read(format!("/proc/{pid}/environ"))
-        .map(|raw| parse_desktop_environ(&raw))
-        .unwrap_or_default();
     let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    let env = fs::read(format!("/proc/{pid}/environ"))
+        .map(|raw| resolve_captured_env_sockets(parse_desktop_environ(&raw), cwd.as_deref()))
+        .unwrap_or_default();
     let socket_arg = fs::read(format!("/proc/{pid}/cmdline"))
         .ok()
         .and_then(|raw| parse_tray_cmdline(&raw))

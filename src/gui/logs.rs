@@ -5,7 +5,7 @@ use eframe::egui::{
 use serde_json::{Map, Value, json};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -46,8 +46,16 @@ impl LogFilterMode {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LogsQueryResult {
+    lines: Vec<String>,
+    audit_log_path: Option<PathBuf>,
+}
+
 #[derive(Clone, Default)]
 pub struct LogsAsyncData {
+    pub source_socket: Option<PathBuf>,
+    pub audit_log_path: Option<PathBuf>,
     pub loading: bool,
     pub loaded_once: bool,
     pub requires_auth: bool,
@@ -56,12 +64,34 @@ pub struct LogsAsyncData {
 }
 
 impl LogsAsyncData {
-    fn finish(&mut self, res: Result<Option<Vec<String>>, String>) {
+    fn switch_socket(&mut self, socket: &Path) {
+        if self.source_socket.as_deref() != Some(socket) {
+            self.source_socket = Some(socket.to_path_buf());
+            self.audit_log_path = None;
+            self.loading = false;
+            self.loaded_once = false;
+            self.requires_auth = false;
+            self.entries.clear();
+            self.error = None;
+        }
+    }
+
+    fn finish_for_socket(
+        &mut self,
+        req_socket: &Path,
+        res: Result<Option<LogsQueryResult>, String>,
+    ) {
+        if self.source_socket.as_deref() != Some(req_socket) {
+            return;
+        }
         self.loading = false;
         match res {
-            Ok(Some(l)) => {
-                (self.entries, self.loaded_once, self.requires_auth) =
-                    (parse_entries(l), true, false);
+            Ok(Some(qr)) => {
+                self.entries = parse_entries(qr.lines);
+                self.audit_log_path = qr.audit_log_path;
+                self.loaded_once = true;
+                self.requires_auth = false;
+                self.error = None;
             }
             // Never auto-spawn pkexec on tab switch; wait for explicit user action.
             Ok(None) => self.requires_auth = true,
@@ -73,6 +103,7 @@ impl LogsAsyncData {
 pub struct LogsTabState {
     pub data: Arc<Mutex<LogsAsyncData>>,
     pub initialized: bool,
+    pub last_socket: Option<PathBuf>,
     pub limit: usize,
     pub filter_mode: LogFilterMode,
     pub session_filter: String,
@@ -90,6 +121,7 @@ impl Default for LogsTabState {
         Self {
             data: Arc::new(Mutex::new(LogsAsyncData::default())),
             initialized: false,
+            last_socket: None,
             limit: 200,
             filter_mode: LogFilterMode::All,
             session_filter: String::new(),
@@ -164,7 +196,16 @@ pub fn step_selection(filtered: &[&AuditEntry], cur: Option<&str>, delta: isize)
     Some(filtered[idx].record_key.clone())
 }
 
+#[cfg(test)]
 pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usize, String> {
+    export_filtered_jsonl_excluding(entries, dest, None)
+}
+
+pub fn export_filtered_jsonl_excluding(
+    entries: &[&AuditEntry],
+    dest: &Path,
+    active_audit_log: Option<&Path>,
+) -> Result<usize, String> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -194,6 +235,25 @@ pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usi
             dest.display()
         ));
     }
+    let default_user_audit = crate::audit::default_user_audit_path();
+    let env_audit = std::env::var_os("AGENT_ROOT_RUNNER_AUDIT_LOG").map(PathBuf::from);
+    let protected_candidates: [Option<&Path>; 4] = [
+        Some(Path::new(crate::audit::PROD_AUDIT_PATH)),
+        Some(default_user_audit.as_path()),
+        env_audit.as_deref(),
+        active_audit_log,
+    ];
+    for candidate in protected_candidates.into_iter().flatten() {
+        if let Ok(live_meta) = fs::metadata(candidate)
+            && live_meta.dev() == meta.dev()
+            && live_meta.ino() == meta.ino()
+        {
+            return Err(format!(
+                "Refusing to overwrite the live audit log ({}); choose a separate export path.",
+                candidate.display()
+            ));
+        }
+    }
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(fail)?;
     file.set_len(0).map_err(fail)?;
@@ -201,14 +261,22 @@ pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usi
     Ok(entries.len())
 }
 
-/// Returns `Ok(Some(lines))` on success, `Ok(None)` when `-32003` requires admin auth.
-fn query_logs_rpc(sock: &Path, limit: usize, t: Duration) -> Result<Option<Vec<String>>, String> {
+/// Returns `Ok(Some(res))` on success, `Ok(None)` when `-32003` requires admin auth.
+fn query_logs_rpc(
+    sock: &Path,
+    limit: usize,
+    t: Duration,
+) -> Result<Option<LogsQueryResult>, String> {
     let p = Map::from_iter([("limit".into(), json!(limit))]);
     match crate::rpc::rpc(sock, "logs", p, t) {
         Ok(r) if r.get("error").is_none() => {
             let arr = r["result"]["lines"].as_array().into_iter().flatten();
             let lines = arr.filter_map(|v| v.as_str().map(str::to_string)).collect();
-            Ok(Some(lines))
+            let audit_log_path = r["result"]["audit_log_path"].as_str().map(PathBuf::from);
+            Ok(Some(LogsQueryResult {
+                lines,
+                audit_log_path,
+            }))
         }
         Ok(r) if r["error"]["code"].as_i64() == Some(-32003) => Ok(None),
         Ok(r) => Err(r["error"]["message"]
@@ -221,6 +289,14 @@ fn query_logs_rpc(sock: &Path, limit: usize, t: Duration) -> Result<Option<Vec<S
 
 impl ControlCenterApp {
     pub(crate) fn render_logs_tab(&mut self, ui: &mut Ui, snap: &DaemonSnapshot) {
+        if self.logs.last_socket.as_deref() != Some(self.socket.as_path()) {
+            self.logs.last_socket = Some(self.socket.clone());
+            self.logs.initialized = false;
+            self.logs.selected_key = None;
+            if let Ok(mut g) = self.logs.data.lock() {
+                g.switch_socket(&self.socket);
+            }
+        }
         if snap.online && !self.logs.initialized {
             self.logs.initialized = true;
             self.probe_logs_unprivileged(ui.ctx().clone());
@@ -370,7 +446,11 @@ impl ControlCenterApp {
                     let save = ui.add_enabled(can_save, compact_primary_button("Save JSONL"));
                     if save.clicked() {
                         let dest = Path::new(self.logs.export_path.trim());
-                        let (msg, err) = match export_filtered_jsonl(f, dest) {
+                        let (msg, err) = match export_filtered_jsonl_excluding(
+                            f,
+                            dest,
+                            v.audit_log_path.as_deref(),
+                        ) {
                             Ok(n) => (format!("Saved {n} records to {}", dest.display()), false),
                             Err(e) => (e, true),
                         };
@@ -562,17 +642,18 @@ impl ControlCenterApp {
 
     pub(crate) fn probe_logs_unprivileged(&mut self, ctx: egui::Context) {
         let data = Arc::clone(&self.logs.data);
+        let (socket, limit) = (self.socket.clone(), self.logs.limit);
         if let Ok(mut g) = data.lock() {
+            g.switch_socket(&socket);
             if g.loading {
                 return;
             }
             (g.loading, g.error) = (true, None);
         }
-        let (socket, limit) = (self.socket.clone(), self.logs.limit);
         std::thread::spawn(move || {
             let res = query_logs_rpc(&socket, limit, Duration::from_secs(5));
             if let Ok(mut g) = data.lock() {
-                g.finish(res);
+                g.finish_for_socket(&socket, res);
             }
             ctx.request_repaint();
         });
@@ -580,7 +661,11 @@ impl ControlCenterApp {
 
     pub(crate) fn refresh_logs(&mut self, ctx: egui::Context) {
         let (data, fb) = (Arc::clone(&self.logs.data), Arc::clone(&self.feedback));
-        if data.lock().is_ok_and(|g| g.loading) {
+        let (socket, auth, limit) = (self.socket.clone(), self.auth.clone(), self.logs.limit);
+        if data
+            .lock()
+            .is_ok_and(|g| g.source_socket.as_deref() == Some(socket.as_path()) && g.loading)
+        {
             return;
         }
         let msg = "Loading audit logs (administrator authorization)...";
@@ -588,35 +673,41 @@ impl ControlCenterApp {
             return;
         }
         if let Ok(mut g) = data.lock() {
+            g.switch_socket(&socket);
             (g.loading, g.error) = (true, None);
         }
         ctx.request_repaint();
 
-        let (socket, auth, limit) = (self.socket.clone(), self.auth.clone(), self.logs.limit);
         std::thread::spawn(move || {
             let lim = limit.to_string();
             let args = ["log", "--json", "--limit", &lim].map(String::from);
             let res = match query_logs_rpc(&socket, limit, Duration::from_secs(8)) {
-                Ok(Some(l)) => Ok(l),
+                Ok(Some(qr)) => Ok(qr),
                 Ok(None) if auth.is_cancelled() => Err("Authorization cancelled.".to_string()),
-                Ok(None) => run_root_cli(&auth, &socket, &args).map(|o| {
-                    o.lines()
+                Ok(None) => run_root_cli(&auth, &socket, &args).map(|o| LogsQueryResult {
+                    lines: o
+                        .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty())
                         .map(Into::into)
-                        .collect()
+                        .collect(),
+                    audit_log_path: None,
                 }),
                 Err(e) => Err(e),
             };
             let notice = match &res {
-                Ok(l) => Some((format!("Loaded {} audit records.", l.len()), false)),
+                Ok(qr) => Some((format!("Loaded {} audit records.", qr.lines.len()), false)),
                 Err(e) => Some((e.clone(), true)),
             };
-            if let Ok(mut g) = data.lock() {
-                g.finish(res.map(Some));
-            }
+            let applied = if let Ok(mut g) = data.lock() {
+                let current = g.source_socket.as_deref() == Some(socket.as_path());
+                g.finish_for_socket(&socket, res.map(Some));
+                current
+            } else {
+                false
+            };
             if let Ok(mut g) = fb.lock() {
-                g.finish_privileged(notice);
+                g.finish_privileged(if applied { notice } else { None });
             }
             ctx.request_repaint();
         });
@@ -869,105 +960,5 @@ fn compact_id(raw: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_entries() -> Vec<AuditEntry> {
-        parse_entries(vec![
-            r#"{"timestamp":"2026-12-01T10:00:00Z","event_type":"ARM","session_id":"sess-alpha","duration_seconds":900,"uid":1000,"pid":101}"#.into(),
-            r#"{"timestamp":"2026-12-01T10:01:00Z","event_type":"EXEC_RESULT","session_id":"sess-alpha","exit_code":0,"command":"systemctl status sshd","uid":1000,"pid":102}"#.into(),
-            r#"{"timestamp":"2026-12-01T10:02:00Z","event_type":"GUARDRAIL_BLOCKED","session_id":"sess-alpha","decision":"BLOCKED","rule":"destructive_rm","command":"rm -rf /","uid":1000,"pid":103}"#.into(),
-            r#"{"timestamp":"2026-12-01T10:03:00Z","event_type":"EXEC_RESULT","session_id":"sess-beta","exit_code":0,"danger_mode":true,"command":"id","uid":1000,"pid":104}"#.into(),
-            r#"{"timestamp":"2026-12-01T10:04:00Z","event_type":"TIMEOUT_LOCK","session_id":"sess-beta","reason":"TIMEOUT_EXPIRED","uid":0,"pid":1}"#.into(),
-        ])
-    }
-
-    #[test]
-    fn category_filtering_counts_and_export_jsonl() {
-        use LogFilterMode::*;
-        let mut e = sample_entries();
-        let extra = parse_entries(vec![
-            r#"{"timestamp":"2026-12-01T10:05:00Z","event_type":"GUARDRAILS_UPDATED","session_id":"sess-beta","disabled_categories":["package_manager"],"uid":1000,"pid":105}"#.into(),
-            "unparsed raw line".into(),
-        ]);
-        let (cnt, m) = (compute_category_counts, entry_matches_filter);
-        assert_eq!(cnt(&e, "", ""), [5, 2, 1, 1, 2]);
-        assert_eq!(cnt(&e, "sess-alpha", ""), [3, 1, 1, 0, 1]);
-        assert_eq!(cnt(&e, "", "SYSTEMCTL"), [1, 1, 0, 0, 0]);
-        assert!(m(&e[2], BlockedOrError, "alpha", "rm -rf"));
-        assert!(!m(&e[2], BlockedOrError, "beta", ""));
-        assert!(m(&e[1], DangerOrBypass, "", ""));
-        assert!(m(&e[0], SessionOrPolicy, "beta", ""));
-        assert!(m(&extra[1], DangerOrBypass, "beta", "package_manager"));
-        assert!(m(&extra[1], SessionOrPolicy, "beta", ""));
-        assert_eq!(pretty_json(&extra[0]), "unparsed raw line");
-        assert!(pretty_json(&e[0]).contains('\n'));
-        e.extend(extra);
-
-        let tmp = std::env::temp_dir().join(format!("arr-log-{}.jsonl", uuid::Uuid::new_v4()));
-        assert_eq!(export_filtered_jsonl(&[&e[2], &e[1]], &tmp).unwrap(), 2);
-        assert_eq!(std::fs::read_to_string(&tmp).unwrap().lines().count(), 2);
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::symlink_metadata(&tmp)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "audit export must be owner-only (0600)");
-            // Pre-existing wider-mode file must have contents replaced and mode tightened to 0600.
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(export_filtered_jsonl(&[&e[0]], &tmp).unwrap(), 1);
-            assert_eq!(std::fs::read_to_string(&tmp).unwrap().lines().count(), 1);
-            let tightened = std::fs::symlink_metadata(&tmp)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(
-                tightened, 0o600,
-                "existing export must be tightened to 0600"
-            );
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn step_selection_navigates_clamps_and_handles_edges() {
-        let entries = sample_entries();
-        let f: Vec<&AuditEntry> = entries.iter().collect();
-        let (a, b, z) = (
-            f[0].record_key.as_str(),
-            f[1].record_key.as_str(),
-            f[f.len() - 1].record_key.as_str(),
-        );
-        assert_eq!(step_selection(&[], None, 1), None);
-        assert_eq!(step_selection(&f, None, 1).as_deref(), Some(a));
-        assert_eq!(step_selection(&f, None, -1).as_deref(), Some(z));
-        assert_eq!(step_selection(&f, Some(a), -1).as_deref(), Some(a));
-        assert_eq!(step_selection(&f, Some(a), 1).as_deref(), Some(b));
-        assert_eq!(
-            step_selection(&f, Some(f[2].record_key.as_str()), -1).as_deref(),
-            Some(b)
-        );
-        assert_eq!(step_selection(&f, Some(z), 1).as_deref(), Some(z));
-        assert_eq!(step_selection(&f, Some("missing#0"), 1).as_deref(), Some(a));
-
-        // Prepending a newer record on reload keeps older record keys stable.
-        let mut raw_lines: Vec<String> = entries.iter().rev().map(|e| e.raw.clone()).collect();
-        raw_lines.push(r#"{"timestamp":"2026-12-01T10:06:00Z","event_type":"DISARM","session_id":"sess-beta","uid":0,"pid":1}"#.into());
-        let reloaded = parse_entries(raw_lines);
-        assert_eq!(reloaded[1].record_key, entries[0].record_key);
-        assert_eq!(reloaded[2].record_key, entries[1].record_key);
-    }
-
-    #[test]
-    fn clock_preview_and_id_helpers_format_records() {
-        let (e, prev) = (sample_entries(), entry_preview_line);
-        assert_eq!(short_clock_time(&e[0]), "10:04:00");
-        assert_eq!(prev(&e[0]).as_deref(), Some("TIMEOUT_EXPIRED"));
-        assert_eq!(prev(&e[2]).as_deref(), Some("rm -rf /"));
-        assert_eq!(prev(&e[4]).as_deref(), Some("session sess-alpha"));
-        assert_eq!(compact_id("arm_1796583823_e02a9b", 12), "arm_1796583…");
-    }
-}
+#[path = "logs_tests.rs"]
+mod tests;

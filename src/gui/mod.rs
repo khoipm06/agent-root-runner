@@ -237,10 +237,12 @@ impl eframe::App for ControlCenterApp {
         }
 
         let cancel_msg: Option<&'static str> = match &self.pending_risky {
-            Some(PendingRiskyAction::Arm { target_socket, .. })
-                if self.socket != *target_socket =>
-            {
-                Some("Daemon socket changed; cancelled pending ARM confirmation.")
+            Some(PendingRiskyAction::Arm {
+                target_socket,
+                expected_session_id,
+                ..
+            }) if self.socket != *target_socket || snap.session_id != *expected_session_id => {
+                Some("Daemon socket or active session changed; cancelled pending ARM confirmation.")
             }
             Some(PendingRiskyAction::UpdateGuardrails {
                 target_socket,
@@ -586,11 +588,21 @@ impl ControlCenterApp {
         });
     }
 
-    pub(crate) fn request_arm(&mut self, base_args: Vec<String>) {
+    pub(crate) fn request_arm(&mut self, frame_snap: &DaemonSnapshot, base_args: Vec<String>) {
+        let target_socket = frame_snap
+            .socket_path
+            .clone()
+            .unwrap_or_else(|| self.socket.clone());
+        let expected_session_id = if frame_snap.armed {
+            frame_snap.session_id.clone()
+        } else {
+            None
+        };
         if self.staged_danger_mode || !self.staged_disabled.is_empty() {
             self.risk_acknowledged_checkbox = false;
             self.pending_risky = Some(PendingRiskyAction::Arm {
-                target_socket: self.socket.clone(),
+                target_socket,
+                expected_session_id,
                 extra_args: base_args,
                 danger_mode: self.staged_danger_mode,
                 disabled: self.staged_disabled.clone(),
@@ -598,13 +610,25 @@ impl ControlCenterApp {
         } else {
             let mut cmd = vec!["arm".to_string()];
             cmd.extend(base_args);
-            self.run_management_action(
-                Some((
-                    "arm",
-                    build_rpc_arm_params(&cmd[1..], false, &BTreeSet::new(), false),
-                )),
+            let mut rpc_params = build_rpc_arm_params(&cmd[1..], false, &BTreeSet::new(), false);
+            match expected_session_id {
+                Some(sid) => {
+                    rpc_params.insert("expected_session_id".into(), json!(sid));
+                    cmd.push("--replace-session-id".into());
+                    cmd.push(sid);
+                }
+                None => {
+                    rpc_params.insert("expected_session_id".into(), Value::Null);
+                    cmd.push("--expect-disarmed".into());
+                }
+            }
+            self.run_management_action_on_socket(
+                target_socket,
+                Some(("arm", rpc_params)),
                 cmd,
+                "Waiting for administrator authorization...",
                 "Session armed with Full Protection.",
+                false,
             );
         }
     }
@@ -696,7 +720,28 @@ impl ControlCenterApp {
                 expected_generation: expected_gen,
             });
         } else {
-            self.reset_guardrails_now();
+            let mut rpc_params = Map::new();
+            rpc_params.insert("disable_all".into(), json!(false));
+            rpc_params.insert("disabled_categories".into(), json!(Vec::<String>::new()));
+            rpc_params.insert("acknowledge_risk".into(), json!(false));
+            rpc_params.insert("expected_session_id".into(), json!(&expected_sid));
+            rpc_params.insert("expected_generation".into(), json!(expected_gen));
+            let cmd = vec![
+                "guardrails".into(),
+                "set".into(),
+                "--session-id".into(),
+                expected_sid,
+                "--generation".into(),
+                expected_gen.to_string(),
+            ];
+            self.run_management_action_on_socket(
+                target_socket,
+                Some(("guardrails", rpc_params)),
+                cmd,
+                "Restoring full guardrail protection...",
+                "All guardrails restored.",
+                true,
+            );
         }
     }
 
@@ -704,11 +749,13 @@ impl ControlCenterApp {
         match action {
             PendingRiskyAction::Arm {
                 target_socket,
+                expected_session_id,
                 extra_args,
                 danger_mode,
                 disabled,
             } => {
-                let rpc_params = build_rpc_arm_params(&extra_args, danger_mode, &disabled, true);
+                let mut rpc_params =
+                    build_rpc_arm_params(&extra_args, danger_mode, &disabled, true);
                 let mut cmd = vec!["arm".to_string()];
                 cmd.extend(extra_args);
                 if danger_mode {
@@ -717,6 +764,17 @@ impl ControlCenterApp {
                     let joined: Vec<&str> = disabled.iter().map(String::as_str).collect();
                     cmd.push("--disable-guardrails".into());
                     cmd.push(joined.join(","));
+                }
+                match expected_session_id {
+                    Some(sid) => {
+                        rpc_params.insert("expected_session_id".into(), json!(sid));
+                        cmd.push("--replace-session-id".into());
+                        cmd.push(sid);
+                    }
+                    None => {
+                        rpc_params.insert("expected_session_id".into(), Value::Null);
+                        cmd.push("--expect-disarmed".into());
+                    }
                 }
                 cmd.push("--accept-risk".into());
                 self.run_management_action_on_socket(

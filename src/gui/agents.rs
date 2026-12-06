@@ -439,9 +439,18 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
     let found_tool = tools_val["result"]["tools"]
         .as_array()
         .is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|t| t["name"].as_str() == Some("run_privileged_command"))
+            tools.iter().any(|t| {
+                let schema = &t["inputSchema"];
+                let has_command_prop =
+                    schema["properties"]["command"]["type"].as_str() == Some("string");
+                let requires_command = schema["required"]
+                    .as_array()
+                    .is_some_and(|req| req.iter().any(|v| v.as_str() == Some("command")));
+                t["name"].as_str() == Some("run_privileged_command")
+                    && schema["type"].as_str() == Some("object")
+                    && has_command_prop
+                    && requires_command
+            })
         });
 
     // Validate the remainder of stdout through EOF so unexpected trailing

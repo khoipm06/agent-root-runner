@@ -410,8 +410,9 @@ fn stale_reused_pid_in_lockfile_is_ignored_and_readonly_lock_probe_works() {
 
 #[test]
 fn fifo_probe_subprocess_entry() {
-    if let Ok(path) = std::env::var("ARR_FIFO_PROBE_PATH") {
+    if let Some(path) = std::env::var_os("ARR_FIFO_PROBE_PATH") {
         assert!(!is_lock_held(Path::new(&path)));
+        println!("FIFO_PROBE_OK");
     }
 }
 
@@ -433,6 +434,23 @@ fn tray_lock_rejects_symlinks_and_nonblocking_fifo_probe() {
     assert_eq!(fs::read_to_string(&victim).unwrap(), "preserve");
     assert!(!is_lock_held(&symlink_lock));
 
+    // Search-only (0311) fallback directory owned by current UID must repair cleanly to 0700.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let search_only = dir.join("search-only-runtime");
+        fs::create_dir(&search_only).unwrap();
+        fs::set_permissions(&search_only, fs::Permissions::from_mode(0o311)).unwrap();
+        ensure_private_dir_at_for_uid(&search_only, unsafe { libc::geteuid() }).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&search_only)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
     // FIFO lock path must return false promptly; run inside a bounded subprocess
     // so a blocking-open regression fails on timeout instead of hanging the suite.
     let fifo = dir.join("fifo.lock");
@@ -446,7 +464,7 @@ fn tray_lock_rejects_symlinks_and_nonblocking_fifo_probe() {
         ])
         .env("ARR_FIFO_PROBE_PATH", &fifo)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
@@ -463,6 +481,14 @@ fn tray_lock_rejects_symlinks_and_nonblocking_fifo_probe() {
         }
     };
     assert!(status.success(), "FIFO probe subprocess failed: {status}");
+    let mut stdout_txt = String::new();
+    if let Some(mut out) = probe.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut out, &mut stdout_txt);
+    }
+    assert!(
+        stdout_txt.contains("FIFO_PROBE_OK"),
+        "FIFO probe subprocess exited without executing probe: {stdout_txt:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -525,6 +551,22 @@ fn tray_readiness_requires_ready_marker_and_resolves_relative_socket() {
             Some(Path::new("/var/tmp"))
         ),
         OsString::from("/run/custom.sock")
+    );
+    assert_eq!(
+        resolve_captured_env_sockets(
+            vec![
+                ("DISPLAY".into(), ":0".into()),
+                ("AGENT_ROOT_RUNNER_SOCKET".into(), "dev/runner.sock".into()),
+            ],
+            Some(Path::new("/var/tmp")),
+        ),
+        vec![
+            ("DISPLAY".into(), ":0".into()),
+            (
+                "AGENT_ROOT_RUNNER_SOCKET".into(),
+                "/var/tmp/dev/runner.sock".into()
+            ),
+        ]
     );
 
     let _ = fs::remove_dir_all(&dir);

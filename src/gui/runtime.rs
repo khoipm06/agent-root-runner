@@ -54,6 +54,7 @@ pub(crate) enum ArmLimitMode {
 pub(crate) enum PendingRiskyAction {
     Arm {
         target_socket: PathBuf,
+        expected_session_id: Option<String>,
         extra_args: Vec<String>,
         danger_mode: bool,
         disabled: BTreeSet<String>,
@@ -166,10 +167,12 @@ fn validate_and_fchmod_dir_0700(dir: &Path, uid: u32) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| format!("Invalid runtime directory path: {}", dir.display()))?;
+    // Open with O_PATH so search-only (e.g. 0311) owner directories can be
+    // validated and repaired via `/proc/self/fd/<fd>` without following symlinks.
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -188,8 +191,9 @@ fn validate_and_fchmod_dir_0700(dir: &Path, uid: u32) -> Result<(), String> {
             dir.display()
         ));
     }
-    if (st.st_mode & 0o077) != 0 {
-        let rc = unsafe { libc::fchmod(fd, 0o700) };
+    if (st.st_mode & 0o777) != 0o700 {
+        let proc_fd = format!("/proc/self/fd/{fd}\0");
+        let rc = unsafe { libc::chmod(proc_fd.as_ptr().cast::<libc::c_char>(), 0o700) };
         let err = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
         if rc != 0 {

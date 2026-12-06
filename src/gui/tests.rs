@@ -188,15 +188,41 @@ fn partial_bypass_modal_discloses_non_ast_effects_from_policy_predicates() {
 
 #[test]
 fn privileged_run_command_errors_when_stdout_pipe_remains_open_past_deadline() {
+    let dir = std::env::temp_dir().join(format!(
+        "arr-gui-stdout-gate-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = dir.join("release.gate");
+    let pid_file = dir.join("holder.pid");
+
     let auth = PrivilegedAuthHandle::default();
     auth.reset();
     let mut cmd = std::process::Command::new("/bin/sh");
-    // Spawn a short background sleep that inherits stdout while parent exits 0 immediately;
-    // timeout (150ms) expires before background process closes stdout.
-    cmd.args(["-c", "printf 'partial'; (sleep 1) & exit 0"]);
+    // Background subshell holds stdout open until the test writes `release.gate`,
+    // eliminating any timing flake under scheduler stalls.
+    cmd.args([
+        "-c",
+        &format!(
+            "printf 'partial'; (printf '%s' \"$$\" > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done) & exit 0",
+            pid_file.display(),
+            gate.display()
+        ),
+    ]);
     let err = auth
         .run_command(cmd, Duration::from_millis(150), "helper failed")
         .unwrap_err();
+    let _ = std::fs::write(&gate, b"go");
+    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = raw.trim().parse::<i32>()
+        && pid > 1
+    {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         err.contains("incomplete") || err.contains("Timed out"),
         "incomplete stdout must return an error instead of empty Ok: {err}"

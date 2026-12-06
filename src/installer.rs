@@ -326,13 +326,16 @@ pub fn install(completions: bool) -> Result<i32, String> {
     println!("Installed desktop application entry: {APP_DESKTOP_PATH}");
 
     if let Some(ref invoker) = invoker {
-        // Use only the invoking user's captured XDG_CONFIG_HOME (never root's
-        // environment); when absent, default to the invoking user's ~/.config.
-        let xdg_cfg = preserved_tray_ctx
+        let captured_xdg = preserved_tray_ctx
             .env
             .iter()
             .find(|(k, _)| k == "XDG_CONFIG_HOME")
             .map(|(_, v)| std::ffi::OsString::from(v));
+        let xdg_cfg = resolve_invoker_xdg_config_override(
+            captured_xdg,
+            std::env::var_os("XDG_CONFIG_HOME"),
+            invoker.uid,
+        );
         if let Some(user_entry) =
             user_owned_autostart_entry_with_xdg(&invoker.home, xdg_cfg.as_deref(), invoker.uid)
         {
@@ -446,12 +449,18 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
 
     refresh_desktop_database();
 
-    if let Some(ref invoker) = invoker
-        && let Some(user_entry) =
-            user_owned_autostart_entry_with_xdg(&invoker.home, captured_xdg.as_deref(), invoker.uid)
-        && fs::remove_file(&user_entry).is_ok()
-    {
-        println!("Removed: {}", user_entry.display());
+    if let Some(ref invoker) = invoker {
+        let xdg_cfg = resolve_invoker_xdg_config_override(
+            captured_xdg,
+            std::env::var_os("XDG_CONFIG_HOME"),
+            invoker.uid,
+        );
+        if let Some(user_entry) =
+            user_owned_autostart_entry_with_xdg(&invoker.home, xdg_cfg.as_deref(), invoker.uid)
+            && fs::remove_file(&user_entry).is_ok()
+        {
+            println!("Removed: {}", user_entry.display());
+        }
     }
 
     let _ = systemctl(&["daemon-reload"]);
@@ -568,6 +577,23 @@ pub fn resolve_xdg_config_dir(home: &Path, xdg_config_home: Option<&OsStr>) -> P
 
 pub fn resolve_user_autostart_entry_path(home: &Path, xdg_config_home: Option<&OsStr>) -> PathBuf {
     resolve_xdg_config_dir(home, xdg_config_home).join("autostart/agent-root-runner-tray.desktop")
+}
+
+/// Resolve an explicit user-scoped `XDG_CONFIG_HOME` override for `uid`:
+/// prefer the running tray's captured environment; otherwise accept an
+/// inherited `XDG_CONFIG_HOME` (e.g. `sudo --preserve-env=XDG_CONFIG_HOME`)
+/// only when it is an absolute real directory owned by `uid`, never root's dir.
+fn resolve_invoker_xdg_config_override(
+    captured: Option<std::ffi::OsString>,
+    env_xdg: Option<std::ffi::OsString>,
+    uid: u32,
+) -> Option<std::ffi::OsString> {
+    if captured.is_some() {
+        return captured;
+    }
+    env_xdg.filter(|raw| {
+        !raw.is_empty() && Path::new(raw).is_absolute() && is_owned_real_dir(Path::new(raw), uid)
+    })
 }
 
 fn is_owned_real_dir(path: &Path, uid: u32) -> bool {
@@ -945,6 +971,19 @@ mod tests {
         fs::create_dir_all(fake_home.join(".config")).unwrap();
         symlink(&autostart, fake_home.join(".config/autostart")).unwrap();
         assert_eq!(user_owned_autostart_entry(&fake_home, uid), None);
+
+        // Inherited XDG_CONFIG_HOME owned by invoker is honored without a tray;
+        // foreign-owned dirs (e.g. /root/.config) are ignored so ~/.config is used.
+        let custom_xdg = dir.join("user-custom-xdg");
+        fs::create_dir_all(&custom_xdg).unwrap();
+        assert_eq!(
+            resolve_invoker_xdg_config_override(None, Some(custom_xdg.as_os_str().into()), uid),
+            Some(custom_xdg.into_os_string())
+        );
+        assert_eq!(
+            resolve_invoker_xdg_config_override(None, Some("/".into()), uid.saturating_add(1)),
+            None
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

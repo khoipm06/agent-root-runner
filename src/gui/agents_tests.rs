@@ -34,7 +34,7 @@ fn mcp_handshake_verifier_validates_initialize_and_tools_list_stdio_stream() {
             "case \"$line2\" in *'\"method\":\"notifications/initialized\"'*) ;; *) exit 4 ;; esac\n",
             "read -r line3 || exit 5\n",
             "case \"$line3\" in *'\"method\":\"tools/list\"'*) ;; *) exit 6 ;; esac\n",
-            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}]}}'"#,
             "\n"
         ),
     )
@@ -56,7 +56,7 @@ fn mcp_handshake_verifier_validates_initialize_and_tools_list_stdio_stream() {
             "\n",
             "read -r _line2 || exit 0\n",
             "read -r _line3 || exit 0\n",
-            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}]}}'"#,
             "\n"
         ),
     )
@@ -79,7 +79,7 @@ fn mcp_handshake_verifier_validates_initialize_and_tools_list_stdio_stream() {
             "\n",
             "read -r _line2 || exit 1\n",
             "read -r _line3 || exit 1\n",
-            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}]}}'"#,
             "\n",
             "printf 'unexpected debug log\\n'\n"
         ),
@@ -112,6 +112,28 @@ fn mcp_handshake_verifier_validates_initialize_and_tools_list_stdio_stream() {
     assert!(
         env_err.contains("jsonrpc"),
         "expected jsonrpc envelope error, got: {env_err}"
+    );
+
+    // Name-only tool without valid object inputSchema and required string `command` must be rejected.
+    let no_schema = dir.join("mock-arr-mcp-noschema.sh");
+    std::fs::write(
+        &no_schema,
+        concat!(
+            "#!/bin/sh\n",
+            "read -r _line1 || exit 1\n",
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
+            "\n",
+            "read -r _line2 || exit 1\n",
+            "read -r _line3 || exit 1\n",
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&no_schema, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        verify_mcp_handshake_with_exe(&no_schema, Path::new("/tmp/unused.sock")).is_err(),
+        "tool without inputSchema must be rejected"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

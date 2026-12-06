@@ -580,6 +580,25 @@ pub fn run_tray(socket_override: Option<&Path>) -> Result<i32, String> {
             if updated.is_none() {
                 break;
             }
+        } else {
+            // Reconnected to a different daemon between status and guardrails_status:
+            // discard mixed responses and immediately invalidate old daemon state.
+            notified_session_id = None;
+            notified_expiry = false;
+            let updated = handle.update(|tray| {
+                tray.socket = active_socket.clone();
+                tray.available = false;
+                tray.armed = false;
+                tray.forever = false;
+                tray.remaining_seconds = None;
+                tray.quota_remaining = None;
+                tray.policy_known = false;
+                tray.danger_mode = false;
+                tray.disabled_guardrails_count = 0;
+            });
+            if updated.is_none() {
+                break;
+            }
         }
 
         for _ in 0..20 {

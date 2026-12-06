@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -46,17 +46,16 @@ fn dir_is_private_for_uid(path: &Path, uid: u32) -> bool {
     })
 }
 
-/// Open `dir` without following symlinks, verify ownership on the opened
-/// descriptor, and tighten permissions to `0700` via `fchmod` on that fd.
-/// Only called when the current effective UID matches `uid` during lock creation.
-fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {
+/// Open `dir` via `O_PATH | O_DIRECTORY | O_NOFOLLOW` so even a search-only
+/// (e.g. `0311`) owner directory can be validated by descriptor and repaired
+/// via `/proc/self/fd/<fd>` without following symlinks or pathname races.
+pub(crate) fn ensure_private_dir_at_for_uid(dir: &Path, uid: u32) -> Result<(), String> {
     if unsafe { libc::geteuid() } != uid {
         return Err(format!(
             "Refusing to create or modify tray fallback runtime directory for uid {uid}"
         ));
     }
-    let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => {
@@ -71,7 +70,7 @@ fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -90,8 +89,9 @@ fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    if (st.st_mode & 0o077) != 0 {
-        let chmod_rc = unsafe { libc::fchmod(fd, 0o700) };
+    if (st.st_mode & 0o777) != 0o700 {
+        let proc_fd = format!("/proc/self/fd/{fd}\0");
+        let chmod_rc = unsafe { libc::chmod(proc_fd.as_ptr().cast::<libc::c_char>(), 0o700) };
         let err = io::Error::last_os_error();
         unsafe { libc::close(fd) };
         if chmod_rc != 0 {
@@ -100,9 +100,15 @@ fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {
                 dir.display()
             ));
         }
-        return Ok(dir);
+        return Ok(());
     }
     unsafe { libc::close(fd) };
+    Ok(())
+}
+
+fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
+    ensure_private_dir_at_for_uid(&dir, uid)?;
     Ok(dir)
 }
 
@@ -189,29 +195,31 @@ pub fn is_tray_running_for_uid(uid: u32) -> bool {
 }
 
 /// Nonblocking, no-follow lock probe that rejects FIFOs, symlinks, and
-/// non-regular files before calling `flock`.
-pub(crate) fn is_lock_held(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new()
+/// non-regular files before calling `flock`, and reads bounded lock contents
+/// directly from that validated file descriptor when the lock is held.
+pub(crate) fn read_held_lock_contents(path: &Path) -> Option<String> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
-    else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() {
-        return false;
+        return None;
     }
     let fd = file.as_raw_fd();
     let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         unsafe { libc::flock(fd, libc::LOCK_UN) };
-        false
-    } else {
-        true
+        return None;
     }
+    let mut contents = String::new();
+    let _ = file.take(256).read_to_string(&mut contents);
+    Some(contents)
+}
+
+pub(crate) fn is_lock_held(path: &Path) -> bool {
+    read_held_lock_contents(path).is_some()
 }
 
 pub(crate) fn is_tray_cmdline(cmdline: &[u8]) -> bool {

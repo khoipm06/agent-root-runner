@@ -51,7 +51,7 @@ impl ControlCenterApp {
                     ("1 hour", 3600),
                 ] {
                     if secondary_button_sized(ui, label, 84.0, can_arm) {
-                        self.request_arm(vec!["--duration".into(), secs.to_string()]);
+                        self.request_arm(snap, vec!["--duration".into(), secs.to_string()]);
                     }
                 }
             });
@@ -66,7 +66,7 @@ impl ControlCenterApp {
             ui.horizontal_wrapped(|ui| {
                 for (label, q) in [("5 commands", 5u64), ("10 commands", 10), ("25 commands", 25)] {
                     if secondary_button_sized(ui, label, 108.0, can_arm) {
-                        self.request_arm(vec!["--quota".into(), q.to_string()]);
+                        self.request_arm(snap, vec!["--quota".into(), q.to_string()]);
                     }
                 }
             });
@@ -80,7 +80,7 @@ impl ControlCenterApp {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 if secondary_button_sized(ui, "Unlimited (Forever)", 168.0, can_arm) {
-                    self.request_arm(vec!["--forever".into()]);
+                    self.request_arm(snap, vec!["--forever".into()]);
                 }
             });
         });
@@ -198,7 +198,7 @@ impl ControlCenterApp {
 
             if ui.add_enabled(can_arm, btn).clicked() {
                 let args = self.build_custom_arm_base_args();
-                self.request_arm(args);
+                self.request_arm(snap, args);
             }
         });
     }

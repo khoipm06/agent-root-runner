@@ -155,7 +155,7 @@ impl ControlCenterApp {
                     };
                     if ui.add_enabled(snap.online && !is_busy, btn).clicked() {
                         let args = self.build_custom_arm_base_args();
-                        self.request_arm(args);
+                        self.request_arm(snap, args);
                     }
                     ui.label(
                         RichText::new("Uses bounds from Session tab.")
@@ -176,12 +176,13 @@ impl ControlCenterApp {
                 .show(ui, |ui| {
                     let mut first = true;
                     for cat in GUARDRAIL_CATEGORIES {
-                        let is_bypassed =
-                            self.staged_danger_mode || self.staged_disabled.contains(cat.id);
+                        let policy_unknown = snap.armed && !can_edit_policy;
+                        let is_bypassed = !policy_unknown
+                            && (self.staged_danger_mode || self.staged_disabled.contains(cat.id));
                         if !category_matches_filter(
                             cat,
                             &self.guardrail_search,
-                            self.guardrail_bypassed_only,
+                            self.guardrail_bypassed_only && !policy_unknown,
                             is_bypassed,
                         ) {
                             continue;
@@ -194,45 +195,59 @@ impl ControlCenterApp {
                         first = false;
 
                         ui.horizontal(|ui| {
-                            let mut protected = !is_bypassed;
-                            let changed = ui
-                                .add_enabled(
-                                    can_edit_policy,
-                                    egui::Checkbox::new(
+                            if policy_unknown {
+                                ui.label(
+                                    RichText::new(cat.title)
+                                        .size(TYPE_BODY)
+                                        .strong()
+                                        .color(INK_SECONDARY),
+                                );
+                            } else {
+                                let mut protected = !is_bypassed;
+                                let changed = ui
+                                    .checkbox(
                                         &mut protected,
                                         RichText::new(cat.title)
                                             .size(TYPE_BODY)
                                             .strong()
                                             .color(INK_PRIMARY),
-                                    ),
-                                )
-                                .changed();
-                            if changed {
-                                if protected {
-                                    if self.staged_danger_mode {
-                                        self.staged_danger_mode = false;
-                                        self.staged_disabled = GUARDRAIL_CATEGORIES
-                                            .iter()
-                                            .filter(|c| c.id != cat.id)
-                                            .map(|c| c.id.to_string())
-                                            .collect();
+                                    )
+                                    .changed();
+                                if changed {
+                                    if protected {
+                                        if self.staged_danger_mode {
+                                            self.staged_danger_mode = false;
+                                            self.staged_disabled = GUARDRAIL_CATEGORIES
+                                                .iter()
+                                                .filter(|c| c.id != cat.id)
+                                                .map(|c| c.id.to_string())
+                                                .collect();
+                                        } else {
+                                            self.staged_disabled.remove(cat.id);
+                                        }
                                     } else {
-                                        self.staged_disabled.remove(cat.id);
+                                        self.staged_disabled.insert(cat.id.to_string());
+                                        if self.staged_disabled.len() == GUARDRAIL_CATEGORIES.len()
+                                        {
+                                            self.staged_danger_mode = true;
+                                            self.staged_disabled.clear();
+                                        }
                                     }
-                                } else {
-                                    self.staged_disabled.insert(cat.id.to_string());
-                                    if self.staged_disabled.len() == GUARDRAIL_CATEGORIES.len() {
-                                        self.staged_danger_mode = true;
-                                        self.staged_disabled.clear();
-                                    }
+                                    self.recompute_dirty(snap);
                                 }
-                                self.recompute_dirty(snap);
                             }
 
                             ui.monospace(RichText::new(cat.id).size(TYPE_META).color(INK_MUTED));
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if is_bypassed {
+                                if policy_unknown {
+                                    ui.label(
+                                        RichText::new("Unknown")
+                                            .size(TYPE_META)
+                                            .strong()
+                                            .color(STATUS_WARN),
+                                    );
+                                } else if is_bypassed {
                                     let col = if self.staged_danger_mode {
                                         STATUS_DANGER
                                     } else {
