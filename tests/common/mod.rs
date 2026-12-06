@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,6 +12,22 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_agent-root-runner");
+
+pub fn spawn_daemon_at(socket: &Path, audit: &Path, allow_user_arm: bool) -> Child {
+    let mut c = Command::new(BIN);
+    c.arg("daemon")
+        .arg("--socket")
+        .arg(socket)
+        .arg("--audit-log")
+        .arg(audit)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if allow_user_arm && unsafe { libc::geteuid() } != 0 {
+        c.arg("--allow-user-arm");
+    }
+    c.spawn().unwrap()
+}
+
 pub struct Harness {
     pub dir: PathBuf,
     pub socket: PathBuf,
@@ -25,20 +42,10 @@ impl Harness {
             Uuid::new_v4()
         ));
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.join("runner.sock");
         let audit = dir.join("audit.log");
-        let mut c = Command::new(BIN);
-        c.arg("daemon")
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--audit-log")
-            .arg(&audit)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if allow_user_arm && unsafe { libc::geteuid() } != 0 {
-            c.arg("--allow-user-arm");
-        }
-        let child = c.spawn().unwrap();
+        let child = spawn_daemon_at(&socket, &audit, allow_user_arm);
         let mut h = Self {
             dir,
             socket,
@@ -74,10 +81,12 @@ impl Harness {
 }
 impl Drop for Harness {
     fn drop(&mut self) {
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        if self.child.try_wait().ok().flatten().is_none() {
+            unsafe {
+                libc::kill(self.child.id() as i32, libc::SIGTERM);
+            }
+            let _ = self.child.wait();
         }
-        let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

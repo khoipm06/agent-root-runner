@@ -1,14 +1,51 @@
 mod common;
 
-use common::{BIN, Harness, call};
+use common::{BIN, Harness, call, spawn_daemon_at};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+fn wait_for_pid_marker(marker: &Path, timeout: Duration) -> i32 {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if let Ok(txt) = fs::read_to_string(marker)
+            && let Ok(pid) = txt.trim().parse::<i32>()
+            && pid > 1
+        {
+            return pid;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "child process did not publish a valid PID marker at {} within {timeout:?}",
+        marker.display()
+    );
+}
+
+fn assert_pid_exited_within(pid: i32, timeout: Duration, context: &str) {
+    let until = Instant::now() + timeout;
+    loop {
+        let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .map(str::to_string)
+            });
+        if state.is_none() || state.as_deref() == Some("Z") {
+            return;
+        }
+        assert!(Instant::now() < until, "{context}: pid {pid} still alive");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 #[test]
 fn paired_backtick_command_does_not_crash_daemon() {
@@ -29,11 +66,19 @@ fn paired_backtick_command_does_not_crash_daemon() {
 fn finite_arm_bounds_its_in_flight_command() {
     let h = Harness::start(true);
     h.arm(1, None);
+    let marker = h.dir.join("finite-child.pid");
+    let tmp_marker = h.dir.join("finite-child.pid.tmp");
+    let command = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > {} && mv {} {}; wait",
+        tmp_marker.display(),
+        tmp_marker.display(),
+        marker.display()
+    );
     let start = Instant::now();
     let r = call(
         &h.socket,
         "exec",
-        json!({"command":"sleep 5","timeout_seconds":10}),
+        json!({"command":command,"timeout_seconds":10}),
     )
     .unwrap();
     let elapsed = start.elapsed();
@@ -49,6 +94,17 @@ fn finite_arm_bounds_its_in_flight_command() {
     assert_eq!(
         call(&h.socket, "status", json!({})).unwrap()["result"]["state"],
         "DISARMED"
+    );
+    let child_pid = wait_for_pid_marker(&marker, Duration::from_secs(1));
+    assert_pid_exited_within(
+        child_pid,
+        Duration::from_secs(3),
+        "descendant survived finite ARM deadline",
+    );
+    let audit = fs::read_to_string(&h.audit).unwrap();
+    assert!(
+        audit.contains("\"event_type\":\"EXEC_TIMEOUT\""),
+        "expiry-terminated command must audit EXEC_TIMEOUT consistently: {audit}"
     );
 }
 
@@ -177,6 +233,33 @@ fn native_client_accepts_capped_large_command_output() {
             .unwrap()
             .contains("stdout truncated at 10MB limit")
     );
+
+    // Also exercise the shipped client's `RpcClient::exchange` reader via `BIN exec`.
+    let cli_out = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args([
+            "exec",
+            "--timeout",
+            "10",
+            "--",
+            "sh",
+            "-c",
+            "head -c 10485800 /dev/zero | tr '\\000' x",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_out.status.code(),
+        Some(0),
+        "BIN exec failed on large output: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(
+        cli_stdout.contains("stdout truncated at 10MB limit"),
+        "shipped CLI did not receive truncated large stdout"
+    );
 }
 
 #[test]
@@ -184,53 +267,12 @@ fn manual_disarm_kills_the_active_process_group() {
     let h = Harness::start(true);
     h.arm(60, None);
     let marker = h.dir.join("child.pid");
-    let socket = h.socket.clone();
-    let command = format!("sleep 30 & echo $! > {}; wait", marker.display());
-    let run = thread::spawn(move || {
-        call(
-            &socket,
-            "exec",
-            json!({"command":command,"timeout_seconds":40}),
-        )
-        .unwrap()
-    });
-    let until = Instant::now() + Duration::from_secs(3);
-    while !marker.exists() && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(marker.exists(), "child process never started");
-    let child_pid: i32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
-    let disarm = call(&h.socket, "disarm", json!({})).unwrap();
-    assert_eq!(disarm["result"]["state"], "DISARMED");
-    let response = run.join().unwrap();
-    assert!(
-        response.get("result").is_some(),
-        "active command did not return after disarm: {response}"
-    );
-    let until = Instant::now() + Duration::from_secs(3);
-    loop {
-        let state = fs::read_to_string(format!("/proc/{child_pid}/stat"))
-            .ok()
-            .and_then(|s| s.split_whitespace().nth(2).map(str::to_string));
-        if state.is_none() || state.as_deref() == Some("Z") {
-            break;
-        }
-        assert!(
-            Instant::now() < until,
-            "child survived process-group disarm: {child_pid}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[test]
-fn manual_disarm_kills_a_setsid_detached_descendant() {
-    let h = Harness::start(true);
-    h.arm(60, None);
-    let marker = h.dir.join("detached.pid");
+    let tmp_marker = h.dir.join("child.pid.tmp");
     let socket = h.socket.clone();
     let command = format!(
-        "setsid sh -c 'echo $$ > {}; exec sleep 30' & wait",
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > {} && mv {} {}; wait",
+        tmp_marker.display(),
+        tmp_marker.display(),
         marker.display()
     );
     let run = thread::spawn(move || {
@@ -241,33 +283,54 @@ fn manual_disarm_kills_a_setsid_detached_descendant() {
         )
         .unwrap()
     });
-    let until = Instant::now() + Duration::from_secs(3);
-    while !marker.exists() && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(marker.exists(), "setsid descendant never started");
-    let child_pid: i32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    let child_pid = wait_for_pid_marker(&marker, Duration::from_secs(3));
+    let disarm = call(&h.socket, "disarm", json!({})).unwrap();
+    assert_eq!(disarm["result"]["state"], "DISARMED");
+    let response = run.join().unwrap();
+    assert!(
+        response.get("result").is_some(),
+        "active command did not return after disarm: {response}"
+    );
+    assert_pid_exited_within(
+        child_pid,
+        Duration::from_secs(3),
+        "child survived process-group disarm",
+    );
+}
+
+#[test]
+fn manual_disarm_kills_a_setsid_detached_descendant() {
+    let h = Harness::start(true);
+    h.arm(60, None);
+    let marker = h.dir.join("detached.pid");
+    let tmp_marker = h.dir.join("detached.pid.tmp");
+    let socket = h.socket.clone();
+    let command = format!(
+        "setsid sh -c 'printf \"%s\" \"$$\" > {} && mv {} {}; exec sleep 30' & wait",
+        tmp_marker.display(),
+        tmp_marker.display(),
+        marker.display()
+    );
+    let run = thread::spawn(move || {
+        call(
+            &socket,
+            "exec",
+            json!({"command":command,"timeout_seconds":40}),
+        )
+        .unwrap()
+    });
+    let child_pid = wait_for_pid_marker(&marker, Duration::from_secs(3));
     call(&h.socket, "disarm", json!({})).unwrap();
     let response = run.join().unwrap();
     assert!(
         response.get("result").is_some(),
         "command did not stop after disarm: {response}"
     );
-
-    let until = Instant::now() + Duration::from_secs(3);
-    loop {
-        let state = fs::read_to_string(format!("/proc/{child_pid}/stat"))
-            .ok()
-            .and_then(|stat| stat.split_whitespace().nth(2).map(str::to_string));
-        if state.is_none() || state.as_deref() == Some("Z") {
-            break;
-        }
-        assert!(
-            Instant::now() < until,
-            "setsid child survived disarm: {child_pid}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert_pid_exited_within(
+        child_pid,
+        Duration::from_secs(3),
+        "setsid child survived disarm",
+    );
 }
 
 #[test]
@@ -298,21 +361,83 @@ fn native_mcp_stdout_is_only_json_rpc() {
         .unwrap();
         writeln!(input,"{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"run_privileged_command\",\"arguments\":{{\"command\":\"echo from-mcp\"}}}}}}").unwrap();
     }
-    let out = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(out);
-    let mut lines = Vec::new();
-    for _ in 0..3 {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        lines.push(serde_json::from_str::<Value>(&line).unwrap());
-    }
-    let _ = child.wait();
+    let mut raw_stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut raw_stdout)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "MCP server exited non-zero: {status}");
+    let raw_lines: Vec<&str> = raw_stdout.lines().collect();
+    assert_eq!(
+        raw_lines.len(),
+        3,
+        "expected exactly 3 JSON-RPC replies through EOF, got: {raw_stdout:?}"
+    );
+    let lines: Vec<Value> = raw_lines
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).expect("non-JSON output on MCP stdout"))
+        .collect();
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(
         lines[1]["result"]["tools"][0]["name"],
         "run_privileged_command"
     );
     assert_eq!(lines[2]["result"]["content"][0]["text"], "from-mcp\n");
+}
+
+#[test]
+fn mcp_ping_stays_responsive_during_blocking_tool_call() {
+    let h = Harness::start(true);
+    h.arm(30, None);
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .arg("--socket")
+        .arg(&h.socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        input,
+        "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"run_privileged_command\",\"arguments\":{{\"command\":\"sleep 2 && echo slow-done\",\"timeout\":10}}}}}}"
+    )
+    .unwrap();
+    let ping_sent = Instant::now();
+    writeln!(
+        input,
+        "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}}"
+    )
+    .unwrap();
+    input.flush().unwrap();
+
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let first: Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(
+        first["id"], 11,
+        "ping must reply before slow tool call finishes: {first}"
+    );
+    assert_eq!(first["result"]["pong"], true);
+    assert!(
+        ping_sent.elapsed() < Duration::from_secs(1),
+        "ping stalled behind slow tool call: {:?}",
+        ping_sent.elapsed()
+    );
+
+    drop(input);
+    let mut second_line = String::new();
+    reader.read_line(&mut second_line).unwrap();
+    let second: Value = serde_json::from_str(&second_line).unwrap();
+    assert_eq!(second["id"], 10);
+    assert_eq!(second["result"]["content"][0]["text"], "slow-done\n");
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -339,20 +464,12 @@ fn unprivileged_peer_cannot_arm_production_mode() {
 fn daemon_restart_resets_state_to_disarmed() {
     let dir = std::env::temp_dir().join(format!("arr-restart-test-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let socket = dir.join("runner.sock");
     let audit = dir.join("audit.log");
 
-    // Start daemon 1 and arm --forever
-    let mut c1 = Command::new(BIN);
-    c1.arg("daemon")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--audit-log")
-        .arg(&audit)
-        .arg("--allow-user-arm")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child1 = c1.spawn().unwrap();
+    // Start daemon 1 and arm --forever (UID-aware: omits --allow-user-arm under root)
+    let mut child1 = spawn_daemon_at(&socket, &audit, true);
 
     let until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < until {
@@ -373,16 +490,7 @@ fn daemon_restart_resets_state_to_disarmed() {
     let _ = fs::remove_file(&socket);
 
     // Start daemon 2 on same socket and audit path
-    let mut c2 = Command::new(BIN);
-    c2.arg("daemon")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--audit-log")
-        .arg(&audit)
-        .arg("--allow-user-arm")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child2 = c2.spawn().unwrap();
+    let mut child2 = spawn_daemon_at(&socket, &audit, true);
 
     let until2 = Instant::now() + Duration::from_secs(8);
     while Instant::now() < until2 {

@@ -70,13 +70,25 @@ fn full_dangerous_mode_skips_ast_env_blacklist_and_child_rlimits_then_resets_cle
         }),
     )
     .unwrap();
+    let rlimit_code = rlimit_blocked["result"]["exit_code"]
+        .as_i64()
+        .unwrap_or_else(|| {
+            panic!("expected numeric exit_code from RLIMIT_FSIZE probe, got: {rlimit_blocked}")
+        });
     assert_ne!(
-        rlimit_blocked["result"]["exit_code"], 0,
+        rlimit_code, 0,
         "506 MiB offset write must fail under normal 500 MiB RLIMIT_FSIZE: {rlimit_blocked}"
     );
+    if let Ok(meta) = fs::metadata(&big_file) {
+        assert!(
+            meta.len() <= 500 * 1024 * 1024,
+            "file grew past 500 MiB RLIMIT_FSIZE cap: {} bytes",
+            meta.len()
+        );
+    }
     let _ = fs::remove_file(&big_file);
 
-    // 2. Enabling Dangerous Mode without acknowledge_risk=true is rejected.
+    // 2. Enabling Dangerous Mode without acknowledge_risk=true is rejected and leaves policy intact.
     let no_ack = call(
         &h.socket,
         "guardrails",
@@ -84,6 +96,10 @@ fn full_dangerous_mode_skips_ast_env_blacklist_and_child_rlimits_then_resets_cle
     )
     .unwrap();
     assert_eq!(no_ack["error"]["code"], -32602);
+    let after_no_ack = call(&h.socket, "guardrails_status", json!({})).unwrap();
+    assert_eq!(after_no_ack["result"]["danger_mode"], false);
+    assert_eq!(after_no_ack["result"]["partial_bypass"], false);
+    assert_eq!(after_no_ack["result"]["disabled_categories"], json!([]));
 
     // 3. Enable Full Dangerous Mode on the active session.
     let danger = call(
