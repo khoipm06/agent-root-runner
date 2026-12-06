@@ -216,3 +216,34 @@ fn drain_keeps_buffered_data_but_gives_up_on_idle_shutdown() {
     assert_eq!(drained.data, b"partial".to_vec());
     assert!(drained.abandoned);
 }
+
+#[test]
+fn danger_mode_bypasses_env_blacklist_while_preserving_syntax_and_nul_safety() {
+    let executor = test_executor();
+    let danger = GuardrailPolicy {
+        disable_all: true,
+        disabled_categories: std::collections::BTreeSet::new(),
+    };
+    let env = json!({
+        "PATH": "/custom/bin:/usr/bin:/bin",
+        "LD_LIBRARY_PATH": "/opt/custom/lib",
+        "LD_PRELOAD": "/opt/custom/hook.so",
+        "PYTHONPATH": "/opt/py",
+        "NODE_OPTIONS": "--max-old-space-size=8192",
+        "GIT_SSH_COMMAND": "ssh -i /tmp/key"
+    });
+    let resolved = executor.validate_environment(Some(&env), &danger).unwrap();
+    assert_eq!(resolved["PATH"], "/custom/bin:/usr/bin:/bin");
+    assert_eq!(resolved["LD_LIBRARY_PATH"], "/opt/custom/lib");
+    assert_eq!(resolved["LD_PRELOAD"], "/opt/custom/hook.so");
+
+    // Malformed identifiers and NUL bytes remain rejected even in Dangerous Mode.
+    assert!(matches!(
+        executor.validate_environment(Some(&json!({"1INVALID": "x"})), &danger),
+        Err(ExecError::InvalidEnv(_))
+    ));
+    assert!(matches!(
+        executor.validate_environment(Some(&json!({"VALID_KEY": "bad\0val"})), &danger),
+        Err(ExecError::InvalidEnv(_))
+    ));
+}

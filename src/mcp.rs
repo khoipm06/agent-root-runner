@@ -210,10 +210,10 @@ pub fn tools_schema() -> Value {
                         },
                         "timeout": {
                             "type": "integer",
-                            "description": "Command timeout in seconds (default: 60)",
+                            "description": "Command timeout in seconds (default: 60; clamped to 3600 unless Dangerous Mode is active, up to 86400)",
                             "default": 60,
                             "minimum": 1,
-                            "maximum": 3600
+                            "maximum": 86400
                         },
                         "workdir": {
                             "type": "string",
@@ -493,5 +493,9 @@ mod tests {
         assert_eq!(strip_leading_sudo_argv(&argv4), &["systemctl", "restart"]);
         let argv5 = vec!["sudo".into(), "-u".into(), "root".into(), "id".into()];
         assert!(strip_leading_sudo_argv(&argv5).is_empty());
+        assert_eq!(
+            tools_schema()["tools"][0]["inputSchema"]["properties"]["timeout"]["maximum"],
+            86400
+        );
     }
 }

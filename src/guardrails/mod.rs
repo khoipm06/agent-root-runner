@@ -8,8 +8,137 @@ mod syntax;
 use self::{chain::*, inspect::*, parser::*, rules_core::*, rules_system::*, syntax::*};
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CategoryInfo {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
+pub const GUARDRAIL_CATEGORIES: &[CategoryInfo] = &[
+    CategoryInfo {
+        id: "evasion",
+        title: "Shell Evasion & Opaque Scripts",
+        description: "Blocks piped shells (curl | sh), inline interpreter scripts (-c), archive extraction, unquoted globs in destructive commands, and untrusted executable paths.",
+    },
+    CategoryInfo {
+        id: "persistence_tamper",
+        title: "Persistence & Service Tampering",
+        description: "Blocks enabling out-of-tree systemd units, modifying root cron/systemd paths, clearing shell/journal history, and tampering with agent-root-runner.",
+    },
+    CategoryInfo {
+        id: "package_state",
+        title: "Core OS Package Protection",
+        description: "Blocks removing critical base packages (kernel, systemd, sudo, ssh) and direct corruption of rpm/dpkg databases.",
+    },
+    CategoryInfo {
+        id: "network",
+        title: "Network & Firewall Isolation",
+        description: "Blocks bringing down network interfaces, disabling NetworkManager, or triggering firewall panic/lockout modes.",
+    },
+    CategoryInfo {
+        id: "mount_integrity",
+        title: "Filesystem Mount Integrity",
+        description: "Blocks unmounting or remounting critical system filesystems (/, /usr, /etc, /var, /boot).",
+    },
+    CategoryInfo {
+        id: "recursive_perm",
+        title: "Recursive Permission & Attribute Mutation",
+        description: "Blocks recursive chmod/chown/chgrp/chattr/setfacl across critical system root directories.",
+    },
+    CategoryInfo {
+        id: "process_integrity",
+        title: "Critical Process Protection",
+        description: "Blocks killing PID 1, systemd, sshd, dbus, polkit, or the agent-root-runner daemon.",
+    },
+    CategoryInfo {
+        id: "auth",
+        title: "Authentication & Credentials",
+        description: "Blocks direct modification of /etc/shadow, /etc/passwd, /etc/sudoers, PAM configs, and SSH authorized_keys.",
+    },
+    CategoryInfo {
+        id: "boot_config",
+        title: "Boot & Systemd Target Config",
+        description: "Blocks modifying /etc/fstab, /etc/default/grub, kernel cmdline, and halt/reboot/rescue target transitions.",
+    },
+    CategoryInfo {
+        id: "bootloader",
+        title: "Bootloader & Kernel Modules",
+        description: "Blocks deleting /boot or EFI variables, grub-install, insmod/rmmod, and ostree admin unlock.",
+    },
+    CategoryInfo {
+        id: "linker",
+        title: "Dynamic Linker & Shared Libraries",
+        description: "Blocks modifying /etc/ld.so.preload, /etc/ld.so.conf, or overwriting system shared libraries (.so).",
+    },
+    CategoryInfo {
+        id: "storage",
+        title: "Block Device Wipe & Root Deletion",
+        description: "Blocks formatting/partitioning/raw-writing mounted disks (mkfs, wipefs, dd, parted) and recursive root deletion (rm -rf /).",
+    },
+    CategoryInfo {
+        id: "resource",
+        title: "Fork Bombs & Resource Exhaustion",
+        description: "Blocks shell fork-bomb patterns, runaway command chains (>512 segments), and child rlimit caps.",
+    },
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuardrailPolicy {
+    pub disable_all: bool,
+    pub disabled_categories: BTreeSet<String>,
+}
+
+impl GuardrailPolicy {
+    pub fn is_valid_category(category: &str) -> bool {
+        GUARDRAIL_CATEGORIES.iter().any(|info| info.id == category)
+    }
+
+    pub fn normalize(&mut self) {
+        if self.disable_all {
+            self.disabled_categories.clear();
+            return;
+        }
+        let valid_disabled = GUARDRAIL_CATEGORIES
+            .iter()
+            .filter(|info| self.disabled_categories.contains(info.id))
+            .count();
+        if valid_disabled == GUARDRAIL_CATEGORIES.len()
+            && self
+                .disabled_categories
+                .iter()
+                .all(|cat| Self::is_valid_category(cat))
+        {
+            self.disable_all = true;
+            self.disabled_categories.clear();
+        }
+    }
+
+    pub fn has_any_bypass(&self) -> bool {
+        self.disable_all || !self.disabled_categories.is_empty()
+    }
+
+    pub fn is_category_disabled(&self, category: &str) -> bool {
+        self.disable_all || self.disabled_categories.contains(category)
+    }
+
+    pub fn bypasses_env_blacklist(&self) -> bool {
+        self.disable_all
+            || (self.is_category_disabled("evasion") && self.is_category_disabled("linker"))
+    }
+
+    pub fn bypasses_rlimits(&self) -> bool {
+        self.disable_all || self.is_category_disabled("resource")
+    }
+
+    pub fn max_timeout_seconds(&self) -> f64 {
+        if self.disable_all { 86_400.0 } else { 3_600.0 }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Cmd {
@@ -144,7 +273,12 @@ pub(super) fn evaluate(input: &str) -> Verdict {
     evaluate_at(input, Path::new("/"))
 }
 
+#[cfg(test)]
 pub fn evaluate_at(input: &str, cwd: &Path) -> Verdict {
+    evaluate_at_with_policy(input, cwd, &GuardrailPolicy::default())
+}
+
+pub fn evaluate_at_with_policy(input: &str, cwd: &Path, policy: &GuardrailPolicy) -> Verdict {
     let s = input.trim();
     if s.is_empty() {
         return Verdict {
@@ -154,110 +288,155 @@ pub fn evaluate_at(input: &str, cwd: &Path) -> Verdict {
             reason: "Empty command string".into(),
         };
     }
-    if fork_bomb(s) {
-        return Verdict::block(
+    if policy.disable_all {
+        return Verdict {
+            allowed: true,
+            rule: None,
+            category: None,
+            reason: "Command permitted (Dangerous Mode: all guardrails skipped)".into(),
+        };
+    }
+    let enforce = |verdict: Verdict| -> Option<Verdict> {
+        if let Some(category) = verdict.category
+            && policy.is_category_disabled(category)
+        {
+            return None;
+        }
+        Some(verdict)
+    };
+    let enforce_opt = |opt: Option<Verdict>| -> Option<Verdict> { opt.and_then(&enforce) };
+
+    if fork_bomb(s)
+        && let Some(v) = enforce(Verdict::block(
             "RULE_RESOURCE_FORK_BOMB",
             "resource",
             "Fork bomb pattern detected",
-        );
+        ))
+    {
+        return v;
     }
     let mut q = parse_chain_at(s, Some(cwd));
     let mut count = 0;
     while !q.is_empty() {
         if count >= 512 {
-            return Verdict::block(
+            if let Some(v) = enforce(Verdict::block(
                 "RULE_RESOURCE_FORK_BOMB",
                 "resource",
                 "Command segment limit exceeded during analysis; execution prohibited",
-            );
+            )) {
+                return v;
+            }
+            break;
         }
         count += 1;
         let c = q.remove(0);
-        if c.syntax {
-            return Verdict::block(
+        if c.syntax
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_SYNTAX_ERROR",
                 "evasion",
                 "Command contains syntax error or unbalanced quotes/parentheses",
-            );
-        };
-        if c.pipe_shell {
-            return Verdict::block(
+            ))
+        {
+            return v;
+        }
+        if c.pipe_shell
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_PIPE_SHELL",
                 "evasion",
                 "Piping arbitrary stream into shell interpreter is prohibited",
-            );
-        };
-        if c.shell_stdin {
-            return Verdict::block(
+            ))
+        {
+            return v;
+        }
+        if c.shell_stdin
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_PIPE_SHELL",
                 "evasion",
                 "Shell or interpreter fed from redirected stdin is prohibited",
-            );
+            ))
+        {
+            return v;
         }
-        if c.process_sub {
-            return Verdict::block(
+        if c.process_sub
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_PROCESS_SUBSTITUTION",
                 "evasion",
                 "Process substitution containing a command list cannot be analyzed safely",
-            );
+            ))
+        {
+            return v;
         }
-        if sed_script_unsafe(&c) {
-            return Verdict::block(
+        if sed_script_unsafe(&c)
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_SED_SCRIPT",
                 "evasion",
                 "sed script command can execute or write arbitrary files",
-            );
+            ))
+        {
+            return v;
         }
-        if untrusted_executable_for_root(&c) {
-            return Verdict::block(
+        if untrusted_executable_for_root(&c)
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_INTERPRETER_CODE",
                 "evasion",
                 "Root execution from an untrusted or mutable executable path is prohibited",
-            );
+            ))
+        {
+            return v;
         }
-        if opaque_interpreter_execution(&c)
+        if (opaque_interpreter_execution(&c)
             || opaque_env_split(&c)
             || opaque_shell_script(&c)
-            || opaque_shell_startup_environment(&c)
-        {
-            return Verdict::block(
+            || opaque_shell_startup_environment(&c))
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_INTERPRETER_CODE",
                 "evasion",
                 "Opaque interpreter, shell-script, or env split-string execution cannot be analyzed safely",
-            );
+            ))
+        {
+            return v;
         }
-        if c.fork || fork_bomb(&c.raw) {
-            return Verdict::block(
+        if (c.fork || fork_bomb(&c.raw))
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_RESOURCE_FORK_BOMB",
                 "resource",
                 "Fork bomb pattern detected",
-            );
-        };
-        if c.unresolved {
-            return Verdict::block(
+            ))
+        {
+            return v;
+        }
+        if c.unresolved
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_UNRESOLVED_VAR",
                 "evasion",
                 "Unresolvable variable expansion in destructive command",
-            );
-        };
-        if !root_mutation_paths_safe(&c) {
-            return Verdict::block(
+            ))
+        {
+            return v;
+        }
+        if !root_mutation_paths_safe(&c)
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_UNRESOLVED_VAR",
                 "evasion",
                 "Root mutations through paths writable by untrusted users are prohibited",
-            );
+            ))
+        {
+            return v;
         }
-        if c.cwd.is_none() && has_relative_mutation(&c) {
-            return Verdict::block(
+        if c.cwd.is_none()
+            && has_relative_mutation(&c)
+            && let Some(v) = enforce(Verdict::block(
                 "RULE_EVASION_UNRESOLVED_VAR",
                 "evasion",
                 "Cannot safely analyze relative filesystem paths after an unresolved directory change",
-            );
+            ))
+        {
+            return v;
         }
-        let result = auth(&c)
+        let result = enforce_opt(auth(&c))
             .or_else(|| {
                 if c.xargs_flow {
-                    Some(Verdict::block(
+                    enforce(Verdict::block(
                         "RULE_PIPELINE_XARGS_DATAFLOW",
                         "storage",
                         "Critical system paths piped into xargs mutating command",
@@ -266,26 +445,22 @@ pub fn evaluate_at(input: &str, cwd: &Path) -> Verdict {
                     None
                 }
             })
-            .or_else(|| storage(&c))
-            .or_else(|| network(&c))
-            .or_else(|| bootloader(&c))
-            .or_else(|| boot_config(&c))
-            .or_else(|| linker(&c))
-            .or_else(|| process(&c))
-            .or_else(|| permissions(&c))
-            .or_else(|| packages(&c))
-            .or_else(|| persistence(&c))
-            .or_else(|| mount(&c))
+            .or_else(|| enforce_opt(storage(&c)))
+            .or_else(|| enforce_opt(network(&c)))
+            .or_else(|| enforce_opt(bootloader(&c)))
+            .or_else(|| enforce_opt(boot_config(&c)))
+            .or_else(|| enforce_opt(linker(&c)))
+            .or_else(|| enforce_opt(process(&c)))
+            .or_else(|| enforce_opt(permissions(&c)))
+            .or_else(|| enforce_opt(packages(&c)))
+            .or_else(|| enforce_opt(persistence(&c)))
+            .or_else(|| enforce_opt(mount(&c)))
             .or_else(|| {
-                // Globs expand at execution time to a set of paths this
-                // analysis cannot enumerate; fail closed for system-mutating
-                // commands and for mount/umount when no concrete rule
-                // already matched the glob operand.
                 if (DESTRUCTIVE.contains(&c.exe.as_str())
                     || ["mount", "umount"].contains(&c.exe.as_str()))
                     && has_unquoted_glob(&c.raw)
                 {
-                    Some(Verdict::block(
+                    enforce(Verdict::block(
                         "RULE_EVASION_UNRESOLVED_VAR",
                         "evasion",
                         "Glob expansion in destructive command cannot be resolved safely",

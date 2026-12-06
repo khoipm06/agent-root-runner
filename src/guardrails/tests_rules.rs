@@ -696,3 +696,51 @@ fn covers_each_guardrail_family_and_evasion_path() {
         assert_eq!(got.rule, Some(expected), "{command}: {got:?}");
     }
 }
+
+#[test]
+fn guardrail_policy_supports_danger_mode_normalization_and_granular_toggles() {
+    assert_eq!(GUARDRAIL_CATEGORIES.len(), 13);
+    for info in GUARDRAIL_CATEGORIES {
+        assert!(GuardrailPolicy::is_valid_category(info.id));
+    }
+    assert!(!GuardrailPolicy::is_valid_category("nonexistent_category"));
+
+    let default_policy = GuardrailPolicy::default();
+    assert!(!default_policy.has_any_bypass());
+    assert!(!default_policy.bypasses_env_blacklist());
+    assert!(!default_policy.bypasses_rlimits());
+    assert_eq!(default_policy.max_timeout_seconds(), 3_600.0);
+    assert!(
+        !evaluate_at_with_policy("python3 -c 'print(1)'", Path::new("/"), &default_policy).allowed
+    );
+    assert!(!evaluate_at_with_policy("rm -rf /", Path::new("/"), &default_policy).allowed);
+
+    let mut evasion_off = GuardrailPolicy::default();
+    evasion_off.disabled_categories.insert("evasion".into());
+    assert!(evasion_off.has_any_bypass());
+    assert!(!evasion_off.bypasses_env_blacklist());
+    assert!(evaluate_at_with_policy("python3 -c 'print(1)'", Path::new("/"), &evasion_off).allowed);
+    assert!(evaluate_at_with_policy("echo hi | sh", Path::new("/"), &evasion_off).allowed);
+    let root_delete = evaluate_at_with_policy("bash -c 'rm -rf /'", Path::new("/"), &evasion_off);
+    assert!(!root_delete.allowed);
+    assert_eq!(root_delete.category, Some("storage"));
+
+    let mut env_bypass = evasion_off.clone();
+    env_bypass.disabled_categories.insert("linker".into());
+    assert!(env_bypass.bypasses_env_blacklist());
+
+    let mut all_thirteen = GuardrailPolicy::default();
+    for info in GUARDRAIL_CATEGORIES {
+        all_thirteen.disabled_categories.insert(info.id.to_string());
+    }
+    all_thirteen.normalize();
+    let normalized = all_thirteen;
+    assert!(normalized.disable_all);
+    assert!(normalized.disabled_categories.is_empty());
+    assert!(normalized.bypasses_env_blacklist());
+    assert!(normalized.bypasses_rlimits());
+    assert_eq!(normalized.max_timeout_seconds(), 86_400.0);
+    assert!(evaluate_at_with_policy("rm -rf /", Path::new("/"), &normalized).allowed);
+    assert!(evaluate_at_with_policy("chmod 777 /etc/shadow", Path::new("/"), &normalized).allowed);
+    assert!(evaluate_at_with_policy(":(){ :|:& };:", Path::new("/"), &normalized).allowed);
+}

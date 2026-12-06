@@ -1,17 +1,18 @@
+mod socket;
+use self::socket::*;
+
 use serde_json::{Map, Value, json};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     flag,
 };
-use std::fs;
-use std::io::{self, BufReader, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::collections::BTreeSet;
+use std::io::{self, BufReader};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,8 +20,8 @@ use std::time::{Duration, Instant};
 use crate::VERSION;
 use crate::audit::{AuditLogger, object};
 use crate::executor::{self, Executor};
-use crate::guardrails;
-use crate::rpc::{MAX_BUFFER, read_limited_line, rpc_error, rpc_result};
+use crate::guardrails::{self, GuardrailPolicy};
+use crate::rpc::{MAX_BUFFER, read_limited_line, rpc_error, rpc_result, send_json_line};
 use crate::state::StateMachine;
 
 pub const MAX_COMMAND: usize = 65_536;
@@ -118,7 +119,7 @@ pub fn run_daemon(
             break;
         }
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
                 transient_errors = 0;
                 let _ = stream.set_read_timeout(Some(CLIENT_IDLE_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(CLIENT_IDLE_TIMEOUT));
@@ -131,9 +132,7 @@ pub fn run_daemon(
                         ),
                         Some(json!({"reason":"CONNECTION_LIMIT_REACHED"})),
                     );
-                    if serde_json::to_writer(&stream, &response).is_ok() {
-                        let _ = stream.write_all(b"\n");
-                    }
+                    let _ = send_json_line(&stream, &response);
                     continue;
                 };
                 let app = app.clone();
@@ -185,284 +184,18 @@ pub fn run_daemon(
     Ok(0)
 }
 
-fn prepare_socket(path: &Path) -> Result<(), String> {
-    let parent = path.parent().ok_or("socket path has no parent directory")?;
-    prepare_socket_parent(parent, unsafe { libc::geteuid() } == 0)?;
-    match fs::symlink_metadata(path) {
-        Ok(md) => {
-            if !md.file_type().is_socket() {
-                return Err(format!(
-                    "Path {} exists and is not a socket file.",
-                    path.display()
-                ));
-            }
-            match UnixStream::connect(path) {
-                Ok(_) => {
-                    return Err(format!(
-                        "Active daemon already listening on {}",
-                        path.display()
-                    ));
-                }
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::ECONNREFUSED) | Some(libc::ENOENT)
-                    ) =>
-                {
-                    fs::remove_file(path).map_err(|e| {
-                        format!("Cannot remove stale socket {}: {e}", path.display())
-                    })?
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Cannot verify existing socket {}: {e}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "Cannot inspect socket path {}: {e}",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn bind_socket(path: &Path) -> Result<UnixListener, String> {
-    let umask = UmaskGuard::set(0o117);
-    let listener =
-        UnixListener::bind(path).map_err(|e| format!("Cannot bind {}: {e}", path.display()))?;
-    drop(umask);
-    Ok(listener)
-}
-
-struct UmaskGuard(libc::mode_t);
-impl UmaskGuard {
-    fn set(mask: libc::mode_t) -> Self {
-        Self(unsafe { libc::umask(mask) })
-    }
-}
-impl Drop for UmaskGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::umask(self.0);
-        }
-    }
-}
-
-pub(crate) enum AcceptErrorPolicy {
-    Continue,
-    Fatal,
-}
-
-pub(crate) fn accept_error_policy(error: &io::Error) -> AcceptErrorPolicy {
-    match error.raw_os_error() {
-        Some(libc::EMFILE)
-        | Some(libc::ENFILE)
-        | Some(libc::ENOMEM)
-        | Some(libc::ENOBUFS)
-        | Some(libc::EAGAIN)
-        | Some(libc::ECONNABORTED)
-        | Some(libc::EINTR) => AcceptErrorPolicy::Continue,
-        None => match error.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => AcceptErrorPolicy::Continue,
-            _ => AcceptErrorPolicy::Fatal,
-        },
-        _ => AcceptErrorPolicy::Fatal,
-    }
-}
-
-pub(crate) struct ConnectionLimiter {
-    active: AtomicUsize,
-    max: usize,
-}
-impl ConnectionLimiter {
-    pub(crate) fn new(max: usize) -> Self {
-        Self {
-            active: AtomicUsize::new(0),
-            max,
-        }
-    }
-    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<ConnectionGuard> {
-        let previous = self.active.fetch_add(1, Ordering::SeqCst);
-        if previous >= self.max {
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            None
-        } else {
-            Some(ConnectionGuard {
-                limiter: self.clone(),
-            })
-        }
-    }
-}
-pub(crate) struct ConnectionGuard {
-    limiter: Arc<ConnectionLimiter>,
-}
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.limiter.active.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct SocketIdentity {
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
-}
-
-pub(crate) fn socket_identity(path: &Path) -> io::Result<SocketIdentity> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_socket() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a socket file",
-        ));
-    }
-    Ok(SocketIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    })
-}
-
-pub(crate) fn remove_owned_socket(path: &Path, ident: &SocketIdentity) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(metadata)
-            if metadata.file_type().is_socket()
-                && metadata.dev() == ident.dev
-                && metadata.ino() == ident.ino =>
-        {
-            fs::remove_file(path).is_ok()
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn prepare_socket_parent(parent: &Path, root_daemon: bool) -> Result<(), String> {
-    if root_daemon {
-        validate_root_socket_parent(parent)
-    } else {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Cannot create socket directory {}: {e}", parent.display()))?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Cannot secure socket directory {}: {e}", parent.display()))?;
-        Ok(())
-    }
-}
-
-fn validate_root_socket_parent(parent: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(parent).map_err(|e| {
-        format!(
-            "Root daemon requires an existing managed socket directory {}: {e}",
-            parent.display()
-        )
-    })?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(format!(
-            "Root daemon socket parent must be a real directory: {}",
-            parent.display()
-        ));
-    }
-    if !root_socket_directory_is_safe(metadata.uid(), metadata.permissions().mode()) {
-        return Err(format!(
-            "Root daemon socket parent must be root-owned and not group/world writable: {}",
-            parent.display()
-        ));
-    }
-    let canonical = fs::canonicalize(parent)
-        .map_err(|e| format!("Cannot resolve socket parent {}: {e}", parent.display()))?;
-    if canonical != parent {
-        return Err(format!(
-            "Root daemon socket parent must not traverse symlinks or dot segments: {}",
-            parent.display()
-        ));
-    }
-    let mut ancestor = canonical.as_path();
-    loop {
-        let metadata = fs::symlink_metadata(ancestor).map_err(|e| {
-            format!(
-                "Cannot inspect socket parent ancestor {}: {e}",
-                ancestor.display()
-            )
-        })?;
-        let mode = metadata.permissions().mode();
-        if !writable_socket_ancestor_is_safe(metadata.uid(), mode) {
-            return Err(format!(
-                "Root daemon socket path traverses an unsafe writable ancestor: {}",
-                ancestor.display()
-            ));
-        }
-        let Some(next) = ancestor.parent() else {
-            break;
-        };
-        if next == ancestor {
-            break;
-        }
-        ancestor = next;
-    }
-    Ok(())
-}
-
-pub(crate) fn root_socket_directory_is_safe(uid: u32, mode: u32) -> bool {
-    uid == 0 && mode & 0o022 == 0
-}
-
-pub(crate) fn writable_socket_ancestor_is_safe(uid: u32, mode: u32) -> bool {
-    uid == 0 && (mode & 0o022 == 0 || mode & 0o1000 != 0)
-}
-
-fn peer(stream: &UnixStream) -> Peer {
-    let mut c = libc::ucred {
-        pid: -1,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut c as *mut _ as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
-        return Peer {
-            pid: -1,
-            uid: u32::MAX,
-            gid: u32::MAX,
-            comm: "[unresolved]".into(),
-        };
-    }
-    let comm = fs::read_to_string(format!("/proc/{}/comm", c.pid))
-        .unwrap_or_else(|_| "[exited]".into())
-        .trim()
-        .to_string();
-    Peer {
-        pid: c.pid,
-        uid: c.uid,
-        gid: c.gid,
-        comm,
-    }
-}
-
 impl Daemon {
     fn client(&self, stream: UnixStream) -> io::Result<()> {
         let creds = peer(&stream);
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut writer = stream;
+        let writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
         loop {
             let line = match read_limited_line(&mut reader) {
                 Ok(Some(x)) => x,
                 Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                     let resp = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":format!("Line length exceeded buffer limit ({MAX_BUFFER} bytes)")}});
-                    serde_json::to_writer(&mut writer, &resp).ok();
-                    writer.write_all(b"\n")?;
+                    let _ = send_json_line(&writer, &resp);
                     break;
                 }
                 Err(e) => return Err(e),
@@ -472,9 +205,7 @@ impl Daemon {
                 continue;
             }
             let response = self.dispatch(txt.trim(), &creds);
-            serde_json::to_writer(&mut writer, &response).map_err(io::Error::other)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
+            send_json_line(&writer, &response)?;
         }
         Ok(())
     }
@@ -554,9 +285,33 @@ impl Daemon {
                     Some(json!({"reason":"AUDIT_FAILURE"})),
                 ),
             },
+            "guardrails_status" => match self.state.guardrails_status() {
+                Ok(result) => rpc_result(id, result),
+                Err(error) => rpc_error(
+                    id,
+                    -32603,
+                    format!("Internal audit/state error: {error}"),
+                    Some(json!({"reason":"AUDIT_FAILURE"})),
+                ),
+            },
+            "guardrails" => self.guardrails_rpc(id, params, p),
             "exec" => self.exec_rpc(id, params, p),
             "logs" => self.logs_rpc(id, params, p),
             _ => rpc_error(id, -32601, format!("Method '{method}' not found"), None),
+        }
+    }
+
+    fn guardrails_rpc(&self, id: Value, pms: Map<String, Value>, p: &Peer) -> Value {
+        let (policy, acknowledge_risk) = match parse_policy_params(&id, &pms, "disable_all") {
+            Ok(v) => v,
+            Err(err_resp) => return err_resp,
+        };
+        match self
+            .state
+            .set_guardrails(policy, acknowledge_risk, p.uid, p.pid)
+        {
+            Ok(v) => rpc_result(id, v),
+            Err(e) => rpc_error(id, e.code, e.message, e.reason.map(|r| json!({"reason":r}))),
         }
     }
 
@@ -632,7 +387,19 @@ impl Daemon {
                 Some(json!({"reason":"INVALID_PARAMS"})),
             );
         }
-        match self.state.arm(duration, quota, forever, p.uid, p.pid) {
+        let (policy, acknowledge_risk) = match parse_policy_params(&id, &pms, "danger_mode") {
+            Ok(v) => v,
+            Err(err_resp) => return err_resp,
+        };
+        match self.state.arm_with_policy(
+            duration,
+            quota,
+            forever,
+            policy,
+            acknowledge_risk,
+            p.uid,
+            p.pid,
+        ) {
             Ok(v) => rpc_result(id, v),
             Err(e) => rpc_error(id, e.code, e.message, e.reason.map(|r| json!({"reason":r}))),
         }
@@ -677,12 +444,12 @@ impl Daemon {
         let raw = params
             .get("timeout_seconds")
             .or_else(|| params.get("timeout"));
-        let timeout = match raw {
+        let requested_timeout = match raw {
             None | Some(Value::Null) => 60.0,
             Some(Value::Number(n)) => n.as_f64().unwrap_or(-1.),
             _ => -1.,
         };
-        if !timeout.is_finite() || timeout <= 0.0 {
+        if !requested_timeout.is_finite() || requested_timeout <= 0.0 {
             return rpc_error(
                 id,
                 -32602,
@@ -690,7 +457,6 @@ impl Daemon {
                 Some(json!({"reason":"INVALID_PARAMS"})),
             );
         }
-        let timeout = timeout.min(3600.);
         let workdir = match params.get("workdir") {
             None => Some("/"),
             Some(Value::String(s)) => Some(s.as_str()),
@@ -740,66 +506,102 @@ impl Daemon {
         if let Some(message) = rejected {
             return admit_error(id, message);
         }
-        let resolved_workdir = match self.executor.resolve_workdir(workdir) {
-            Ok(directory) => directory,
-            Err(error) => {
+        let mut attempt = 0u8;
+        let (timeout, resolved_workdir, admission) = loop {
+            let (active_policy, policy_gen) = match self.state.active_guardrail_policy() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return rpc_error(
+                        id,
+                        -32603,
+                        format!("Internal audit/state error: {error}"),
+                        Some(json!({"reason":"AUDIT_FAILURE"})),
+                    );
+                }
+            };
+            let timeout = requested_timeout.min(active_policy.max_timeout_seconds());
+            if let Err(error) = self.executor.validate_environment(env, &active_policy) {
                 let (code, message, data) = executor::error(error);
                 return rpc_error(id, code, message, Some(data));
             }
-        };
-        let verdict = guardrails::evaluate_at(&command, &resolved_workdir.path);
-        if !verdict.allowed {
-            let rule = verdict.rule.unwrap_or("RULE_GUARDRAIL");
-            let reason = verdict.reason;
-            let category = verdict.category;
-            if let Err(error) = self.state.audit_event(
-                "EXEC_BLOCKED",
-                Some(p.pid),
-                Some(p.uid),
-                Some(p.gid),
-                Some(&p.comm),
-                object(&[
-                    ("command", json!(command)),
-                    ("decision", json!("GUARDRAIL_BLOCKED")),
-                    ("rule", json!(rule)),
-                    ("reason", json!(reason)),
-                    ("exit_code", json!(126)),
-                    (
-                        "category",
-                        category.map(|x| json!(x)).unwrap_or(Value::Null),
-                    ),
-                ]),
-            ) {
+            let resolved_workdir = match self.executor.resolve_workdir(workdir) {
+                Ok(directory) => directory,
+                Err(error) => {
+                    let (code, message, data) = executor::error(error);
+                    return rpc_error(id, code, message, Some(data));
+                }
+            };
+            let verdict = guardrails::evaluate_at_with_policy(
+                &command,
+                &resolved_workdir.path,
+                &active_policy,
+            );
+            if !verdict.allowed {
+                let rule = verdict.rule.unwrap_or("RULE_GUARDRAIL");
+                let reason = verdict.reason;
+                let category = verdict.category;
+                if let Err(error) = self.state.audit_event(
+                    "EXEC_BLOCKED",
+                    Some(p.pid),
+                    Some(p.uid),
+                    Some(p.gid),
+                    Some(&p.comm),
+                    object(&[
+                        ("command", json!(command)),
+                        ("decision", json!("GUARDRAIL_BLOCKED")),
+                        ("rule", json!(rule)),
+                        ("reason", json!(reason)),
+                        ("exit_code", json!(126)),
+                        (
+                            "category",
+                            category.map(|x| json!(x)).unwrap_or(Value::Null),
+                        ),
+                    ]),
+                ) {
+                    return rpc_error(
+                        id,
+                        -32603,
+                        format!("Internal audit error: {error}"),
+                        Some(json!({"reason":"AUDIT_FAILURE"})),
+                    );
+                }
                 return rpc_error(
                     id,
-                    -32603,
-                    format!("Internal audit error: {error}"),
-                    Some(json!({"reason":"AUDIT_FAILURE"})),
+                    -32002,
+                    format!("Destabilization guardrail violation: {reason}"),
+                    Some(json!({"rule":rule,"reason":reason,"category":category})),
                 );
             }
-            return rpc_error(
-                id,
-                -32002,
-                format!("Destabilization guardrail violation: {reason}"),
-                Some(json!({"rule":rule,"reason":reason,"category":category})),
-            );
-        }
-        let admission = match self.state.admit(p.pid, p.uid, p.gid, &p.comm, &command) {
-            Ok(a) => a,
-            Err(e) => return admit_error(id, e),
+            match self.state.admit_with_generation(
+                p.pid,
+                p.uid,
+                p.gid,
+                &p.comm,
+                &command,
+                Some(policy_gen),
+            ) {
+                Ok(a) => break (timeout, resolved_workdir, a),
+                Err(e) if e.contains("changed concurrently") && attempt == 0 => {
+                    attempt += 1;
+                }
+                Err(e) => return admit_error(id, e),
+            }
         };
         let effective = admission
             .remaining_seconds
             .filter(|x| *x > 0.)
             .map(|x| timeout.min(x))
             .unwrap_or(timeout);
+        let mut start_data =
+            object(&[("command", json!(command)), ("decision", json!("ADMITTED"))]);
+        tag_policy_bypass(&admission.policy, &mut start_data);
         if let Err(error) = self.state.audit_event(
             "EXEC_START",
             Some(p.pid),
             Some(p.uid),
             Some(p.gid),
             Some(&p.comm),
-            object(&[("command", json!(command)), ("decision", json!("ADMITTED"))]),
+            start_data,
         ) {
             return rpc_error(
                 id,
@@ -842,6 +644,7 @@ impl Daemon {
                 if !result.timed_out {
                     event_data.insert("decision".into(), json!("ALLOWED"));
                 }
+                tag_policy_bypass(&admission.policy, &mut event_data);
                 if let Err(error) = self
                     .state
                     .record_execution(event_type, p.pid, p.uid, p.gid, &p.comm, event_data)
@@ -870,6 +673,83 @@ impl Daemon {
     }
 }
 
+fn parse_policy_params(
+    id: &Value,
+    pms: &Map<String, Value>,
+    flag_label: &str,
+) -> Result<(GuardrailPolicy, bool), Value> {
+    let disable_all = match pms.get("disable_all").or_else(|| pms.get("danger_mode")) {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => {
+            return Err(rpc_error(
+                id.clone(),
+                -32602,
+                format!("Invalid params: {flag_label} must be a boolean"),
+                Some(json!({"reason":"INVALID_PARAMS"})),
+            ));
+        }
+    };
+    let acknowledge_risk = match pms.get("acknowledge_risk") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => {
+            return Err(rpc_error(
+                id.clone(),
+                -32602,
+                "Invalid params: acknowledge_risk must be a boolean",
+                Some(json!({"reason":"INVALID_PARAMS"})),
+            ));
+        }
+    };
+    let mut disabled_categories = BTreeSet::new();
+    match pms.get("disabled_categories") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(rpc_error(
+                        id.clone(),
+                        -32602,
+                        "Invalid params: disabled_categories must contain strings",
+                        Some(json!({"reason":"INVALID_PARAMS"})),
+                    ));
+                };
+                disabled_categories.insert(s.to_string());
+            }
+        }
+        _ => {
+            return Err(rpc_error(
+                id.clone(),
+                -32602,
+                "Invalid params: disabled_categories must be an array of strings",
+                Some(json!({"reason":"INVALID_PARAMS"})),
+            ));
+        }
+    }
+    Ok((
+        GuardrailPolicy {
+            disable_all,
+            disabled_categories,
+        },
+        acknowledge_risk,
+    ))
+}
+
+fn tag_policy_bypass(policy: &GuardrailPolicy, data: &mut Map<String, Value>) {
+    if policy.has_any_bypass() {
+        data.insert("danger_mode".into(), json!(policy.disable_all));
+        if !policy.disabled_categories.is_empty() {
+            let cats: Vec<&str> = policy
+                .disabled_categories
+                .iter()
+                .map(String::as_str)
+                .collect();
+            data.insert("disabled_categories".into(), json!(cats));
+        }
+    }
+}
+
 pub(crate) fn admit_error(id: Value, message: String) -> Value {
     let (code, reason) = if message.contains("audit") || message.contains("Audit") {
         (-32603, "AUDIT_FAILURE")
@@ -877,6 +757,8 @@ pub(crate) fn admit_error(id: Value, message: String) -> Value {
         (-32001, "QUOTA_EXHAUSTED")
     } else if message.starts_with("Invalid params") {
         (-32602, "INVALID_PARAMS")
+    } else if message.contains("changed concurrently") {
+        (-32001, "CONCURRENT_POLICY_CHANGE")
     } else {
         (-32001, "DISARMED")
     };

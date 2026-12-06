@@ -2,6 +2,7 @@ mod helpers;
 use self::helpers::*;
 
 use crate::audit::{AuditLogger, object};
+use crate::guardrails::GuardrailPolicy;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::sync::{
@@ -27,6 +28,7 @@ pub(super) struct Session {
     pub(super) left: Option<u64>,
     pub(super) uid: u32,
     pub(super) pid: i32,
+    pub(super) guardrails: GuardrailPolicy,
 }
 pub(super) struct Inner {
     pub(super) armed: bool,
@@ -55,6 +57,7 @@ pub struct StateMachine {
 #[derive(Clone, Debug)]
 pub struct Admission {
     pub remaining_seconds: Option<f64>,
+    pub policy: GuardrailPolicy,
     pub(crate) deadline: Option<Instant>,
     pub(super) generation: u64,
     pub(super) final_slot: bool,
@@ -63,7 +66,7 @@ pub struct SpawnPermit<'a> {
     pub(super) _guard: MutexGuard<'a, Inner>,
 }
 #[derive(Clone, Copy, Default)]
-struct AuditPeer<'a> {
+pub(super) struct AuditPeer<'a> {
     pub(super) pid: Option<i32>,
     pub(super) uid: Option<u32>,
     pub(super) gid: Option<u32>,
@@ -242,6 +245,7 @@ impl StateMachine {
         }
         Ok(result)
     }
+    #[cfg(test)]
     pub fn arm(
         &self,
         duration: Option<u64>,
@@ -250,11 +254,33 @@ impl StateMachine {
         uid: u32,
         pid: i32,
     ) -> Result<Value, RpcError> {
+        self.arm_with_policy(
+            duration,
+            quota,
+            forever,
+            GuardrailPolicy::default(),
+            false,
+            uid,
+            pid,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_with_policy(
+        &self,
+        duration: Option<u64>,
+        quota: Option<u64>,
+        forever: bool,
+        policy: GuardrailPolicy,
+        acknowledge_risk: bool,
+        uid: u32,
+        pid: i32,
+    ) -> Result<Value, RpcError> {
         if !self.allows_management_uid(uid) {
             return Err(RpcError::permission(format!(
                 "Permission denied: Arming requires root privileges (peer_uid == 0, got {uid}). Run 'sudo agent-root-runner arm' to enable."
             )));
         }
+        let policy = validate_and_normalize_policy(policy, acknowledge_risk)?;
         if forever && duration.is_some() {
             return Err(RpcError::invalid(
                 "'forever' and a duration are mutually exclusive",
@@ -317,6 +343,9 @@ impl StateMachine {
         g.commands = 0;
         g.last = None;
         g.last_admit = None;
+        let disabled_vec: Vec<String> = policy.disabled_categories.iter().cloned().collect();
+        let danger_mode = policy.disable_all;
+        let has_bypass = policy.has_any_bypass();
         g.session = Some(Session {
             id: id.clone(),
             started: now,
@@ -326,9 +355,23 @@ impl StateMachine {
             left: quota,
             uid,
             pid,
+            guardrails: policy,
         });
         let exp = duration.map(|d| ts(now + Duration::from_secs(d)));
         let dv = duration.map(|d| json!(d)).unwrap_or(Value::Null);
+        let mut arm_audit = object(&[
+            ("session_id", json!(id)),
+            ("forever", json!(forever)),
+            ("duration_seconds", dv.clone()),
+            ("timeout_seconds", dv),
+            ("quota", quota.map(|q| json!(q)).unwrap_or(Value::Null)),
+            ("expires_at", exp.map(|e| json!(e)).unwrap_or(Value::Null)),
+        ]);
+        if has_bypass {
+            arm_audit.insert("danger_mode".into(), json!(danger_mode));
+            arm_audit.insert("disabled_categories".into(), json!(disabled_vec));
+            arm_audit.insert("acknowledged_risk".into(), json!(acknowledge_risk));
+        }
         if let Err(error) = self.emit_locked(
             &mut g,
             "ARM",
@@ -337,14 +380,7 @@ impl StateMachine {
                 uid: Some(uid),
                 ..Default::default()
             },
-            object(&[
-                ("session_id", json!(id)),
-                ("forever", json!(forever)),
-                ("duration_seconds", dv.clone()),
-                ("timeout_seconds", dv),
-                ("quota", quota.map(|q| json!(q)).unwrap_or(Value::Null)),
-                ("expires_at", exp.map(|e| json!(e)).unwrap_or(Value::Null)),
-            ]),
+            arm_audit,
         ) {
             g.armed = false;
             g.session = None;
@@ -369,6 +405,9 @@ impl StateMachine {
         let elapsed = active_elapsed(&g);
         let n = g.commands;
         g.armed = false;
+        if let Some(session) = g.session.as_mut() {
+            session.guardrails = GuardrailPolicy::default();
+        }
         g.last = Some("MANUAL_DISARM".into());
         // Invalidate a final-quota command that may be admitted but not yet
         // spawned when an explicit manual disarm arrives.
@@ -405,6 +444,9 @@ impl StateMachine {
         let sid = g.session.as_ref().map(|s| json!(s.id));
         let elapsed = active_elapsed(&g);
         g.armed = false;
+        if let Some(session) = g.session.as_mut() {
+            session.guardrails = GuardrailPolicy::default();
+        }
         g.last = Some("SHUTDOWN".into());
         g.generation += 1;
         let commands = g.commands;
@@ -497,6 +539,7 @@ impl StateMachine {
         }
         Ok(Some(msg))
     }
+    #[cfg(test)]
     pub fn admit(
         &self,
         pid: i32,
@@ -504,6 +547,17 @@ impl StateMachine {
         gid: u32,
         comm: &str,
         command: &str,
+    ) -> Result<Admission, String> {
+        self.admit_with_generation(pid, uid, gid, comm, command, None)
+    }
+    pub fn admit_with_generation(
+        &self,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        comm: &str,
+        command: &str,
+        expected_generation: Option<u64>,
     ) -> Result<Admission, String> {
         let mut g = self
             .inner
@@ -571,6 +625,16 @@ impl StateMachine {
             self.transition(&mut g, "TIMEOUT_EXPIRED", "TIMEOUT_LOCK", None)?;
             return Err("Service is DISARMED. Run 'sudo agent-root-runner arm' to enable.".into());
         }
+        if let Some(expected) = expected_generation
+            && g.generation != expected
+        {
+            return Err("Session or guardrail policy changed concurrently; retry command.".into());
+        }
+        let session_policy = g
+            .session
+            .as_ref()
+            .map(|s| s.guardrails.clone())
+            .unwrap_or_default();
         let mut final_slot = false;
         if let Some(s) = g.session.as_mut()
             && let Some(left) = s.left.as_mut()
@@ -589,6 +653,7 @@ impl StateMachine {
         }
         let admission = Admission {
             remaining_seconds: remain,
+            policy: session_policy,
             deadline,
             generation: g.generation,
             final_slot,
@@ -774,6 +839,11 @@ impl StateMachine {
         // the session that authorized it, and re-arm is possible again.
         g.in_flight = false;
         g.last_admit = None;
+        if !g.armed
+            && let Some(session) = g.session.as_mut()
+        {
+            session.guardrails = GuardrailPolicy::default();
+        }
         tag_exec_record(&g, event_type, &mut data);
         let result = self.emit_locked(
             &mut g,
@@ -792,7 +862,7 @@ impl StateMachine {
         }
         result
     }
-    fn transition(
+    pub(super) fn transition(
         &self,
         g: &mut Inner,
         reason: &str,
@@ -810,6 +880,11 @@ impl StateMachine {
             .unwrap_or(Value::Null);
         let elapsed = active_elapsed(g);
         g.armed = false;
+        if reason != "QUOTA_EXHAUSTED"
+            && let Some(session) = g.session.as_mut()
+        {
+            session.guardrails = GuardrailPolicy::default();
+        }
         g.last = Some(reason.into());
         if was {
             g.generation += 1;
@@ -837,7 +912,7 @@ impl StateMachine {
         }
         result
     }
-    fn emit_locked(
+    pub(super) fn emit_locked(
         &self,
         g: &mut Inner,
         event_type: &str,
@@ -861,7 +936,7 @@ impl StateMachine {
             }
         }
     }
-    fn kill(&self) {
+    pub(super) fn kill(&self) {
         let p = self.pgid.load(Ordering::SeqCst);
         if p > 0 {
             crate::executor::kill_process_tree(p);

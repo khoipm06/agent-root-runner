@@ -643,3 +643,105 @@ fn exec_audit_records_carry_the_authorizing_session_id() {
     );
     let _ = fs::remove_file(p);
 }
+
+#[test]
+fn session_guardrails_require_risk_ack_bump_generation_and_reset_on_disarm_or_expiry() {
+    let (m, p) = machine();
+    let mut evasion_only = GuardrailPolicy::default();
+    evasion_only.disabled_categories.insert("evasion".into());
+    assert_eq!(
+        m.set_guardrails(evasion_only.clone(), true, 0, 1)
+            .unwrap_err()
+            .code,
+        -32602
+    );
+    assert_eq!(
+        m.arm_with_policy(Some(30), None, false, evasion_only.clone(), false, 0, 1)
+            .unwrap_err()
+            .code,
+        -32602
+    );
+
+    let mut invalid = GuardrailPolicy::default();
+    invalid.disabled_categories.insert("unknown_rule".into());
+    assert_eq!(
+        m.arm_with_policy(Some(30), None, false, invalid, true, 0, 1)
+            .unwrap_err()
+            .code,
+        -32602
+    );
+
+    m.arm(Some(30), Some(2), false, 0, 1).unwrap();
+    let (initial_policy, gen_before) = m.active_guardrail_policy().unwrap();
+    assert!(!initial_policy.has_any_bypass());
+
+    assert_eq!(
+        m.set_guardrails(evasion_only.clone(), true, 1000, 1)
+            .unwrap_err()
+            .code,
+        -32003
+    );
+
+    let updated = m.set_guardrails(evasion_only.clone(), true, 0, 1).unwrap();
+    assert_eq!(updated["danger_mode"], false);
+    assert_eq!(updated["partial_bypass"], true);
+    assert_eq!(updated["disabled_categories"], json!(["evasion"]));
+    let (active_after, gen_after) = m.active_guardrail_policy().unwrap();
+    assert_eq!(active_after, evasion_only);
+    assert!(
+        gen_after > gen_before,
+        "policy mutation must advance generation to prevent TOCTOU admission"
+    );
+
+    // Stale generation from before set_guardrails must be rejected without burning quota.
+    let stale_err = m
+        .admit_with_generation(1, 0, 0, "test", "echo stale", Some(gen_before))
+        .unwrap_err();
+    assert!(stale_err.contains("changed concurrently"), "{stale_err}");
+    assert_eq!(m.status().unwrap()["quota_remaining"], 2);
+
+    // Matching generation succeeds and embeds the active policy into Admission.
+    let admitted = m
+        .admit_with_generation(1, 0, 0, "test", "echo fresh", Some(gen_after))
+        .unwrap();
+    assert_eq!(admitted.policy, evasion_only);
+    m.record_execution("EXEC_ALLOWED", 1, 0, 0, "test", object(&[]))
+        .unwrap();
+
+    // Enabling all 13 categories normalizes to full danger_mode.
+    let mut all_cats = GuardrailPolicy::default();
+    for info in crate::guardrails::GUARDRAIL_CATEGORIES {
+        all_cats.disabled_categories.insert(info.id.to_string());
+    }
+    let updated_full = m.set_guardrails(all_cats, true, 0, 1).unwrap();
+    assert_eq!(updated_full["danger_mode"], true);
+    assert_eq!(updated_full["partial_bypass"], false);
+    assert!(m.active_guardrail_policy().unwrap().0.disable_all);
+
+    // Restoring default protection does not require acknowledge_risk.
+    let restored = m
+        .set_guardrails(GuardrailPolicy::default(), false, 0, 1)
+        .unwrap();
+    assert_eq!(restored["danger_mode"], false);
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    // Disarming wipes active overrides.
+    let full_danger = GuardrailPolicy {
+        disable_all: true,
+        disabled_categories: std::collections::BTreeSet::new(),
+    };
+    m.set_guardrails(full_danger.clone(), true, 0, 1).unwrap();
+    m.disarm(0).unwrap();
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    // Timeout expiry also wipes active overrides.
+    m.arm_with_policy(Some(1), None, false, full_danger, true, 0, 1)
+        .unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    let post_expiry = m.guardrails_status().unwrap();
+    assert_eq!(post_expiry["is_armed"], false);
+    assert_eq!(post_expiry["danger_mode"], false);
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    let _ = fs::remove_file(p);
+}

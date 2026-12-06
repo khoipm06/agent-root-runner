@@ -1,4 +1,7 @@
 use super::*;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
 
 #[test]
 fn root_socket_parent_policy_rejects_shared_or_redirected_paths_without_mutation() {
@@ -271,6 +274,16 @@ fn admit_errors_are_classified_by_cause() {
     assert_eq!(invalid["error"]["code"], -32602);
     assert_eq!(invalid["error"]["data"]["reason"], "INVALID_PARAMS");
 
+    let concurrent = admit_error(
+        id.clone(),
+        "Session or guardrail policy changed concurrently; retry command.".into(),
+    );
+    assert_eq!(concurrent["error"]["code"], -32001);
+    assert_eq!(
+        concurrent["error"]["data"]["reason"],
+        "CONCURRENT_POLICY_CHANGE"
+    );
+
     let disarmed = admit_error(
         id,
         "Service is DISARMED. Run 'sudo agent-root-runner arm' to enable.".into(),
@@ -340,5 +353,89 @@ fn daemon_handles_extend_rpc_with_quota_and_time() {
     let denied = daemon.dispatch(&req, &unprivileged);
     assert_eq!(denied["error"]["code"], -32003);
 
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn invalid_env_is_rejected_before_admission_without_exec_start_or_quota_refund_noise() {
+    let root = std::env::temp_dir().join(format!(
+        "arr-exec-env-precheck-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let audit = root.join("audit.log");
+    let (daemon, state) = exec_rpc_test_daemon(&audit);
+    let peer = test_peer();
+
+    state.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    let mut params = Map::new();
+    params.insert("command".into(), json!("true"));
+    params.insert("env".into(), json!({"LD_PRELOAD": "/tmp/evil.so"}));
+
+    let resp = daemon.exec_rpc(json!(1), params, &peer);
+    assert_eq!(resp["error"]["code"], -32602);
+    assert_eq!(state.status().unwrap()["quota_remaining"], 1);
+    let log = fs::read_to_string(&audit).unwrap();
+    assert!(
+        !log.contains("EXEC_START") && !log.contains("QUOTA_REFUND"),
+        "invalid env should fail before admission: {log}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed() {
+    let root = std::env::temp_dir().join(format!(
+        "arr-exec-policy-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let audit = root.join("audit.log");
+    let (daemon, state) = exec_rpc_test_daemon(&audit);
+    let daemon = Arc::new(daemon);
+    state.arm(Some(60), Some(40), false, 0, 1).unwrap();
+
+    let d_exec = Arc::clone(&daemon);
+    let exec_worker = std::thread::spawn(move || {
+        let peer = test_peer();
+        let mut admitted = 0u64;
+        for i in 0..20 {
+            let mut p = Map::new();
+            p.insert("command".into(), json!("true"));
+            let resp = d_exec.exec_rpc(json!(i + 1), p, &peer);
+            if resp.get("error").is_none() {
+                admitted += 1;
+            } else {
+                assert_ne!(
+                    resp["error"]["data"]["reason"], "DISARMED",
+                    "armed session must never misreport DISARMED during policy toggle: {resp}"
+                );
+            }
+        }
+        admitted
+    });
+
+    let st_toggle = Arc::clone(&state);
+    let toggle_worker = std::thread::spawn(move || {
+        for step in 0..20 {
+            let mut policy = GuardrailPolicy::default();
+            let ack = if step % 2 == 0 {
+                policy.disable_all = true;
+                true
+            } else {
+                false
+            };
+            let _ = st_toggle.set_guardrails(policy, ack, 0, 1);
+        }
+    });
+
+    let admitted = exec_worker.join().unwrap();
+    toggle_worker.join().unwrap();
+    let status = state.status().unwrap();
+    assert_eq!(status["is_armed"], true);
+    assert_eq!(status["commands_executed"].as_u64().unwrap(), admitted);
+    assert_eq!(status["quota_remaining"].as_u64().unwrap(), 40 - admitted);
     fs::remove_dir_all(&root).unwrap();
 }

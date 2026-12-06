@@ -4,6 +4,7 @@ use common::{BIN, Harness, call};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -401,4 +402,26 @@ fn daemon_restart_resets_state_to_disarmed() {
     unsafe { libc::kill(child2.id() as i32, libc::SIGTERM) };
     let _ = child2.wait();
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn daemon_survives_abrupt_client_disconnect_without_sigpipe_termination() {
+    let mut h = Harness::start(true);
+    for _ in 0..8 {
+        let mut s = UnixStream::connect(&h.socket).unwrap();
+        writeln!(
+            s,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"status","params":{}})
+        )
+        .unwrap();
+        drop(s);
+    }
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        h.child.try_wait().unwrap().is_none(),
+        "daemon must not exit when a client drops the socket before reading its response"
+    );
+    let pong = call(&h.socket, "ping", json!({})).unwrap();
+    assert_eq!(pong["result"]["status"], "ok");
 }

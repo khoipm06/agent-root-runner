@@ -1,3 +1,4 @@
+use crate::guardrails::GuardrailPolicy;
 use crate::state::{Admission, StateMachine};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -100,6 +101,7 @@ fn prohibited_env_name(name: &str) -> bool {
         || PROHIBITED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+#[derive(Debug)]
 pub enum ExecError {
     InvalidEnv(String),
     InvalidWorkdir(String),
@@ -136,7 +138,15 @@ impl Executor {
             user_mode,
         }
     }
+    #[cfg(test)]
     fn environment(&self, input: Option<&Value>) -> Result<HashMap<String, String>, ExecError> {
+        self.validate_environment(input, &GuardrailPolicy::default())
+    }
+    pub fn validate_environment(
+        &self,
+        input: Option<&Value>,
+        policy: &GuardrailPolicy,
+    ) -> Result<HashMap<String, String>, ExecError> {
         let mut e = HashMap::from([
             (
                 "PATH".into(),
@@ -165,6 +175,7 @@ impl Executor {
                 "Invalid params: 'env' must be an object of strings".into(),
             ));
         };
+        let bypass_blacklist = policy.bypasses_env_blacklist();
         for (k, v) in map {
             let Some(value) = v.as_str() else {
                 return Err(ExecError::InvalidEnv(format!(
@@ -185,7 +196,7 @@ impl Executor {
                     "Null bytes forbidden in environment: {k:?}"
                 )));
             }
-            if prohibited_env_name(k) {
+            if !bypass_blacklist && prohibited_env_name(k) {
                 return Err(ExecError::InvalidEnv(format!(
                     "Prohibited environment variable injection detected: {k}"
                 )));
@@ -289,14 +300,11 @@ impl Executor {
                 truncated: false,
             });
         }
-        let env = self.environment(env)?;
+        let env = self.validate_environment(env, &admission.policy)?;
         let start = Instant::now();
-        // The RPC layer clamps `timeout` to (0, 3600] and rejects
-        // non-finite values, but `execute` is also a public API:
-        // from_secs_f64 panics on negative/NaN input, and a panic aborts
-        // this daemon — so clamp defensively here.
+        let max_timeout = admission.policy.max_timeout_seconds();
         let timeout = if timeout.is_finite() {
-            timeout.clamp(0.0, 3600.0)
+            timeout.clamp(0.0, max_timeout)
         } else {
             0.0
         };
@@ -305,11 +313,9 @@ impl Executor {
             .deadline
             .map(|arm_deadline| arm_deadline.min(user_deadline))
             .unwrap_or(user_deadline);
+        let bypass_rlimits = admission.policy.bypasses_rlimits();
         let (cpu_soft, cpu_hard) = cpu_rlimits_for(deadline.saturating_duration_since(start));
-        // Fork-bomb bound for a non-root child, sampled before the spawn so
-        // the limit can never sit below the uid's live task count (see
-        // NPROC_FORK_MARGIN). Root children skip the limit entirely.
-        let nproc_bound = if unsafe { libc::geteuid() } != 0 {
+        let nproc_bound = if !bypass_rlimits && unsafe { libc::geteuid() } != 0 {
             Some(
                 (uid_task_count(unsafe { libc::getuid() }) as libc::rlim_t)
                     .saturating_add(NPROC_FORK_MARGIN),
@@ -336,29 +342,21 @@ impl Executor {
                     return Err(std::io::Error::last_os_error());
                 }
                 set_limit("RLIMIT_CORE", libc::RLIMIT_CORE, 0, 0)?;
-                set_limit("RLIMIT_NOFILE", libc::RLIMIT_NOFILE, 1024, 1024)?;
-                // RLIMIT_NPROC binds only for a non-root child: the kernel
-                // exempts UID 0 (and CAP_SYS_RESOURCE/CAP_SYS_ADMIN
-                // holders) from fork() user-process accounting, so
-                // applying it to a root child is a no-op. For a root child
-                // the limit stays unset and its process count is bounded
-                // by other means — the deployment's cgroup `pids` limit
-                // (systemd TasksMax=) and this executor's post-run SIGKILL
-                // process-tree sweep. For a non-root child the fork bomb
-                // is bounded to NPROC_FORK_MARGIN tasks above its uid's
-                // ambient count, sampled before the spawn.
-                if libc::geteuid() != 0
-                    && let Some(bound) = nproc_bound
-                {
-                    set_limit("RLIMIT_NPROC", libc::RLIMIT_NPROC, bound, bound)?;
+                if !bypass_rlimits {
+                    set_limit("RLIMIT_NOFILE", libc::RLIMIT_NOFILE, 1024, 1024)?;
+                    if libc::geteuid() != 0
+                        && let Some(bound) = nproc_bound
+                    {
+                        set_limit("RLIMIT_NPROC", libc::RLIMIT_NPROC, bound, bound)?;
+                    }
+                    set_limit("RLIMIT_CPU", libc::RLIMIT_CPU, cpu_soft, cpu_hard)?;
+                    set_limit(
+                        "RLIMIT_FSIZE",
+                        libc::RLIMIT_FSIZE,
+                        500 * 1024 * 1024,
+                        500 * 1024 * 1024,
+                    )?;
                 }
-                set_limit("RLIMIT_CPU", libc::RLIMIT_CPU, cpu_soft, cpu_hard)?;
-                set_limit(
-                    "RLIMIT_FSIZE",
-                    libc::RLIMIT_FSIZE,
-                    500 * 1024 * 1024,
-                    500 * 1024 * 1024,
-                )?;
                 if arm_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
                 }
@@ -530,6 +528,20 @@ pub fn enable_child_subreaper() -> std::io::Result<()> {
     }
 }
 
+fn is_child_subreaper() -> bool {
+    let mut flag: libc::c_int = 0;
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_GET_CHILD_SUBREAPER,
+            &mut flag as *mut libc::c_int,
+            0,
+            0,
+            0,
+        )
+    };
+    rc == 0 && flag != 0
+}
+
 /// Kill the ordinary process group and descendants that moved into other
 /// sessions. The daemon is configured as a Linux child subreaper, so detached
 /// grandchildren become visible in its /proc children list and can be reaped.
@@ -543,14 +555,17 @@ pub fn kill_process_tree(root_pid: i32) {
     }
 
     let daemon_pid = unsafe { libc::getpid() };
+    let reap_adopted = is_child_subreaper();
     let mut empty_passes = 0;
     for _ in 0..100 {
         let mut victims = Vec::new();
         let mut visited = std::collections::HashSet::new();
         collect_descendants(root_pid, &mut visited, &mut victims);
-        let mut adopted = process_children(daemon_pid);
-        adopted.retain(|pid| *pid != root_pid);
-        victims.extend(adopted);
+        if reap_adopted {
+            let mut adopted = process_children(daemon_pid);
+            adopted.retain(|pid| *pid != root_pid);
+            victims.extend(adopted);
+        }
         victims.sort_unstable();
         victims.dedup();
 
