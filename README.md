@@ -24,10 +24,9 @@ append-only audit log.
   guardrails, environment blacklists, and child `rlimit` caps—automatically
   resetting to Full Protection on disarm, expiry, or daemon restart.
 - **Native Desktop Control Center & System Tray**: Manage sessions, toggle
-  guardrails, dry-run test commands in the Policy Simulator, run root commands
-  in the Operator Console, inspect/export JSONL audit logs, control the
-  `systemd` service, and register MCP servers with AI agent CLIs from a native
-  `egui` desktop window (`agent-root-runner gui`).
+  guardrails, inspect/export JSONL audit logs, control the `systemd` service,
+  and register MCP servers with AI agent CLIs from a native `egui` desktop
+  window (`agent-root-runner gui`).
 - **Fail-closed audit log**: Every admission, rejection, policy update, and
   execution result is synced to `/var/log/agent-root-runner/audit.log`.
 
@@ -144,19 +143,14 @@ agent-root-runner gui --tab guardrails
 ```
 
 Running `gui` when a window is already open focuses the existing instance and
-switches to `--tab` (`session`, `guardrails`, `console`, `logs`, `system`).
+switches to `--tab` (`session`, `guardrails`, `logs`, `system`).
 
-- **Session**: Quick presets, custom session builder (Duration, Quota,
-  Duration+Quota, Forever), dual progress bars, and combined Time + Quota
-  extension.
+- **Session**: Quick presets, custom session builder, live progress, and
+  session extension controls.
 - **Guardrails & Dangerous Mode**: Master Dangerous Mode toggle, category
   search/filter, staged policy bar, and responsibility confirmation dialog.
-- **Simulator & Console**: Side-by-side dry-run comparison between Full
-  Protection and your active/staged policy, plus an isolated Operator Root
-  Console with `stdout`/`stderr` capture.
 - **Audit Logs**: Filter by outcome, active `session_id`, or full-text search;
-  inspect structured fields and raw JSON; send commands to the Simulator; export
-  filtered JSONL.
+  inspect structured fields and raw JSON; export filtered JSONL.
 - **System & Agents**: Binary/daemon version sync diagnostics, `~/.local/bin`
   shadow detection, `systemd` service controls (`Start`/`Restart`/`Stop`/`Enable`),
   System Tray controls & login autostart toggle, system install/repair/uninstall,
@@ -222,7 +216,7 @@ The MCP server exposes `run_privileged_command` (`command`, `workdir`,
 |---|---|
 | `Permission denied` on socket | Add your user to the socket group (`sudo usermod -aG wheel "$USER"` or `sudo`/`adm`) and re-login |
 | `Service is DISARMED` | Arm via `sudo agent-root-runner arm` or `agent-root-runner gui` |
-| Blocked command (`exit 126`) | Run `agent-root-runner guardrails check -- <cmd>` or use the Simulator tab to inspect the rule and category |
+| Blocked command (`exit 126`) | Run `agent-root-runner guardrails check -- <cmd>` to inspect the matching rule and category |
 | Stale CLI behavior | Remove any shadowing `~/.local/bin/agent-root-runner` binary so `PATH` resolves `/usr/local/bin/agent-root-runner` |
 | Daemon offline | Run `systemctl status agent-root-runner` or start it from `agent-root-runner gui --tab system` |
 

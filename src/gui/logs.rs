@@ -10,7 +10,7 @@ use super::theme::{
     ACCENT_SELECTION_BG, INK_MUTED, INK_ON_SELECTION, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER,
     STATUS_WARN, SURFACE_HOVER, TYPE_META, secondary_button, section_frame, section_heading,
 };
-use super::{ActiveTab, ControlCenterApp, DaemonSnapshot};
+use super::{ControlCenterApp, DaemonSnapshot};
 use crate::audit_view::{AuditEntry, Severity, parse_entries};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,7 +302,6 @@ impl ControlCenterApp {
 
         ui.add_space(8.0);
 
-        let mut send_to_sim: Option<(String, String)> = None;
         let selected_entry = self
             .logs
             .selected_seq
@@ -413,18 +412,12 @@ impl ControlCenterApp {
                 ui.label(RichText::new("Selected Record").strong().color(INK_PRIMARY));
                 ui.add_space(6.0);
                 if let Some(entry) = selected_entry {
-                    render_entry_detail(ui, entry, pane_scroll_h, &mut send_to_sim);
+                    render_entry_detail(ui, entry, pane_scroll_h);
                 } else {
                     ui.label(RichText::new("Select an audit event to inspect.").color(INK_MUTED));
                 }
             });
         });
-
-        if let Some((cmd, wd)) = send_to_sim {
-            self.console.sim_command = cmd;
-            self.console.sim_workdir = wd;
-            self.active_tab = ActiveTab::Console;
-        }
     }
 
     pub(crate) fn refresh_logs(&mut self, ctx: egui::Context) {
@@ -503,12 +496,7 @@ fn severity_ink(sev: Severity) -> egui::Color32 {
     }
 }
 
-fn render_entry_detail(
-    ui: &mut egui::Ui,
-    entry: &AuditEntry,
-    max_h: f32,
-    send_to_sim: &mut Option<(String, String)>,
-) {
+fn render_entry_detail(ui: &mut egui::Ui, entry: &AuditEntry, max_h: f32) {
     ScrollArea::vertical()
         .id_salt("audit_detail_scroll")
         .max_height(max_h)
@@ -610,10 +598,6 @@ fn render_entry_detail(
                                 .size(TYPE_META)
                                 .color(INK_SECONDARY),
                         );
-                        if ui.small_button("Send to Simulator").clicked() {
-                            let wd = val["workdir"].as_str().unwrap_or("/").to_string();
-                            *send_to_sim = Some((entry.command.clone(), wd));
-                        }
                         if ui.small_button("Copy").clicked() {
                             ui.ctx().copy_text(entry.command.clone());
                         }
