@@ -48,13 +48,13 @@ pub(super) fn inspect_shebang_script(command: &Cmd) -> Option<Result<Vec<Cmd>, (
         return None;
     }
     let Ok(mut file) = fs::File::open(&path) else {
-        return (unsafe { libc::geteuid() } == 0).then_some(Err(()));
+        return (effective_execution_uid() == 0).then_some(Err(()));
     };
     let mut prefix = [0; 2];
     if file.read_exact(&mut prefix).is_err() || prefix != *b"#!" {
         return None;
     }
-    if unsafe { libc::geteuid() } == 0 {
+    if effective_execution_uid() == 0 {
         // Root must not execute a path whose contents were merely inspected
         // earlier; a caller could replace it between analysis and spawn.
         return Some(Err(()));
@@ -399,7 +399,7 @@ pub(super) fn executable_path(command: &Cmd) -> Option<PathBuf> {
 }
 
 pub(super) fn untrusted_executable_for_root(command: &Cmd) -> bool {
-    if unsafe { libc::geteuid() } != 0 {
+    if effective_execution_uid() != 0 {
         return false;
     }
     let Some(token) = command.tokens.first() else {

@@ -772,3 +772,84 @@ fn session_guardrails_require_risk_ack_bump_generation_and_reset_on_disarm_or_ex
 
     let _ = fs::remove_file(p);
 }
+
+#[test]
+fn extend_keeps_start_fixed_and_rejects_expired_session() {
+    let (m, p) = machine();
+    m.arm(Some(10), None, false, 0, 1).unwrap();
+    let before_admit = m.admit(1, 0, 0, "test", "true").unwrap();
+    let before_deadline = before_admit.deadline.unwrap();
+    m.record_execution("EXEC_ALLOWED", 1, 0, 0, "test", object(&[]))
+        .unwrap();
+
+    let extended = m.extend(Some(5), None, 0, 1).unwrap();
+    assert_eq!(extended["duration_seconds"], 15);
+    let after_admit = m.admit(1, 0, 0, "test", "true").unwrap();
+    let after_deadline = after_admit.deadline.unwrap();
+    m.record_execution("EXEC_ALLOWED", 1, 0, 0, "test", object(&[]))
+        .unwrap();
+    let delta = after_deadline.saturating_duration_since(before_deadline);
+    assert_eq!(
+        delta,
+        Duration::from_secs(5),
+        "extending by 5s must shift enforced deadline by exactly 5s, not 10s"
+    );
+
+    // An expired session must transition to DISARMED and reject extend.
+    m.disarm(0).unwrap();
+    m.arm(Some(1), None, false, 0, 1).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    let err = m.extend(Some(10), None, 0, 1).unwrap_err();
+    assert_eq!(err.code, -32602);
+    assert_eq!(m.status().unwrap()["is_armed"], false);
+    let _ = fs::remove_file(p);
+}
+
+#[test]
+fn refund_quota_rearm_resets_guardrails_and_binding_rejects_stale_updates() {
+    let (m, p) = machine();
+    let full_danger = GuardrailPolicy {
+        disable_all: true,
+        disabled_categories: std::collections::BTreeSet::new(),
+    };
+    m.arm_with_policy(None, Some(1), false, full_danger.clone(), true, 0, 1)
+        .unwrap();
+    let admitted = m.admit(1, 0, 0, "test", "true").unwrap();
+    assert!(admitted.policy.disable_all);
+    // Final slot transitions to QUOTA_EXHAUSTED; refunding re-arms with full protection.
+    assert_eq!(m.status().unwrap()["is_armed"], false);
+    m.refund_quota().unwrap();
+    assert_eq!(m.status().unwrap()["is_armed"], true);
+    let post_refund = m.guardrails_status().unwrap();
+    assert_eq!(post_refund["danger_mode"], false);
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    // Binding checks reject mismatched session_id or stale generation without mutating policy.
+    let sid = post_refund["session_id"].as_str().unwrap().to_string();
+    let rev = post_refund["generation"].as_u64().unwrap();
+    let bad_sid = m
+        .set_guardrails_checked(
+            full_danger.clone(),
+            true,
+            Some("arm_wrong"),
+            Some(rev),
+            0,
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(bad_sid.reason.as_deref(), Some("SESSION_MISMATCH"));
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    let bad_gen = m
+        .set_guardrails_checked(full_danger.clone(), true, Some(&sid), Some(rev + 99), 0, 1)
+        .unwrap_err();
+    assert_eq!(bad_gen.reason.as_deref(), Some("CONCURRENT_POLICY_CHANGE"));
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    let ok = m
+        .set_guardrails_checked(full_danger, true, Some(&sid), Some(rev), 0, 1)
+        .unwrap();
+    assert_eq!(ok["danger_mode"], true);
+    assert!(ok["generation"].as_u64().unwrap() > rev);
+    let _ = fs::remove_file(p);
+}

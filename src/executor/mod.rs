@@ -1,5 +1,5 @@
 use crate::guardrails::GuardrailPolicy;
-use crate::state::{Admission, StateMachine};
+use crate::state::{ActiveProcess, Admission, StateMachine};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -203,7 +203,9 @@ impl Executor {
             if k.contains('\0') || value.contains('\0') {
                 return Err(format!("Null bytes forbidden in environment: {k:?}"));
             }
-            if !bypass_blacklist && prohibited_env_name(k) {
+            if (!bypass_blacklist && prohibited_env_name(k))
+                || (!policy.disable_all && matches!(k.as_str(), "PATH" | "BASH_ENV" | "ENV"))
+            {
                 return Err(format!(
                     "Prohibited environment variable injection detected: {k}"
                 ));
@@ -369,7 +371,7 @@ impl Executor {
                 Ok(())
             });
         }
-        let spawn_permit = self
+        let mut spawn_permit = self
             .state
             .spawn_permit(admission)
             .map_err(ExecError::AdmissionInvalid)?;
@@ -388,6 +390,7 @@ impl Executor {
             }
         };
         let pgid = child.id() as i32;
+        let active_proc = spawn_permit.register_child(pgid);
         self.pgid.store(pgid, Ordering::SeqCst);
         drop(spawn_permit);
         let stdout = child
@@ -416,14 +419,19 @@ impl Executor {
         });
         let mut timed_out = false;
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
+            match active_proc.try_wait(&mut child) {
+                Ok(Some(s)) => {
+                    if s.signal() == Some(libc::SIGKILL)
+                        && (Instant::now() >= deadline || self.state.admission_expired(admission))
+                    {
+                        timed_out = true;
+                    }
+                    break s;
+                }
                 Ok(None) if Instant::now() >= deadline => {
                     timed_out = true;
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                    break wait_after_kill(&mut child, &readers_stop)?;
+                    active_proc.kill_group();
+                    break wait_after_kill(&mut child, &active_proc, &readers_stop)?;
                 }
                 Ok(None) => {
                     let sleep_for = deadline
@@ -440,17 +448,13 @@ impl Executor {
                     // storm cannot spin this loop forever.
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        unsafe {
-                            libc::kill(-pgid, libc::SIGKILL);
-                        }
-                        break wait_after_kill(&mut child, &readers_stop)?;
+                        active_proc.kill_group();
+                        break wait_after_kill(&mut child, &active_proc, &readers_stop)?;
                     }
                     thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) => {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
+                    active_proc.kill_group();
                     // This executor is abandoning the execution: make sure
                     // the readers stop too instead of polling a pipe that
                     // an unkilled descendant might still hold open.
@@ -668,9 +672,10 @@ fn collect_drained(rx: &mpsc::Receiver<DrainedOutput>) -> DrainedOutput {
 /// never be left running unbounded on this executor's behalf.
 fn wait_after_kill(
     child: &mut std::process::Child,
+    active_proc: &ActiveProcess,
     readers_stop: &AtomicBool,
 ) -> Result<std::process::ExitStatus, ExecError> {
-    match child.wait() {
+    match active_proc.wait(child) {
         Ok(status) => Ok(status),
         Err(e) => {
             readers_stop.store(true, Ordering::Relaxed);

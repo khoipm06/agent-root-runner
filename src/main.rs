@@ -235,14 +235,17 @@ fn run() -> Result<i32, String> {
             accept_risk,
         } => {
             let cleaned = cli_guardrails::validate_category_list(&disable_guardrails)?;
-            let has_bypass = danger_mode || !cleaned.is_empty();
+            let mut effective = guardrails::GuardrailPolicy {
+                disable_all: danger_mode,
+                disabled_categories: cleaned.iter().cloned().collect(),
+            };
+            effective.normalize();
+            let has_bypass = effective.has_any_bypass();
             let ack = if has_bypass {
-                let desc = if danger_mode {
-                    "Dangerous Mode (skip all guardrails)".to_string()
-                } else {
-                    format!("Disable categories: {}", cleaned.join(", "))
-                };
-                cli_guardrails::confirm_guardrail_risk(accept_risk, &desc)?;
+                cli_guardrails::confirm_guardrail_risk(
+                    accept_risk,
+                    &cli_guardrails::policy_risk_scope(&effective),
+                )?;
                 true
             } else {
                 false
@@ -445,6 +448,7 @@ fn management(
                 }
             }
             if result["is_armed"].as_bool() == Some(true)
+                && let Some(status_sid) = result["session_id"].as_str()
                 && let Ok(gr) = rpc(
                     &socket,
                     "guardrails_status",
@@ -452,6 +456,8 @@ fn management(
                     Duration::from_secs(5),
                 )
                 && let Some(gr_res) = gr.get("result")
+                && gr_res["is_armed"].as_bool() == Some(true)
+                && gr_res["session_id"].as_str() == Some(status_sid)
             {
                 if gr_res["danger_mode"].as_bool() == Some(true) {
                     println!("Guardrails: Dangerous Mode (all guardrails skipped)");

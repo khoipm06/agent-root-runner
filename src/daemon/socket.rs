@@ -169,13 +169,46 @@ pub(crate) fn remove_owned_socket(path: &Path, ident: &SocketIdentity) -> bool {
 
 pub(crate) fn prepare_socket_parent(parent: &Path, root_daemon: bool) -> Result<(), String> {
     if root_daemon {
-        validate_root_socket_parent(parent)
-    } else {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Cannot create socket directory {}: {e}", parent.display()))?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Cannot secure socket directory {}: {e}", parent.display()))?;
-        Ok(())
+        return validate_root_socket_parent(parent);
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "Socket parent must be a real directory: {}",
+                    parent.display()
+                ));
+            }
+            let euid = unsafe { libc::geteuid() };
+            if metadata.uid() != euid {
+                return Err(format!(
+                    "Socket parent {} must be owned by uid {euid}",
+                    parent.display()
+                ));
+            }
+            if metadata.permissions().mode() & 0o022 != 0 {
+                return Err(format!(
+                    "Existing socket parent {} is group/world writable; refusing to modify permissions",
+                    parent.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("Cannot create socket directory {}: {e}", parent.display()))?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Cannot secure socket directory {}: {e}", parent.display()))?;
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "Cannot inspect socket directory {}: {e}",
+            parent.display()
+        )),
     }
 }
 

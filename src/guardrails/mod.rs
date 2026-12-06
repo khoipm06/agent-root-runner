@@ -224,6 +224,32 @@ pub(super) const SHELLS: &[&str] = &[
 pub(super) const SHELL_COMMANDS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh"];
 thread_local! {
     static SCRIPT_ANALYSIS_DEPTH: Cell<u8> = const { Cell::new(0) };
+    static EXECUTION_UID_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+pub(super) fn effective_execution_uid() -> u32 {
+    EXECUTION_UID_OVERRIDE.with(|override_uid| {
+        override_uid
+            .get()
+            .unwrap_or_else(|| unsafe { libc::geteuid() })
+    })
+}
+struct ExecutionUidGuard {
+    previous: Option<u32>,
+}
+impl ExecutionUidGuard {
+    fn enter(uid: u32) -> Self {
+        let previous = EXECUTION_UID_OVERRIDE.with(|cell| {
+            let prev = cell.get();
+            cell.set(Some(uid));
+            prev
+        });
+        Self { previous }
+    }
+}
+impl Drop for ExecutionUidGuard {
+    fn drop(&mut self) {
+        EXECUTION_UID_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
 }
 // Bounds native recursion through parse_chain_at -> parse -> unwrap ->
 // parse_chain_at (e.g. `eval eval eval ...`). Without it, deeply nested
@@ -278,6 +304,16 @@ pub fn evaluate_at(input: &str, cwd: &Path) -> Verdict {
     evaluate_at_with_policy(input, cwd, &GuardrailPolicy::default())
 }
 
+pub fn evaluate_at_with_policy_as_uid(
+    input: &str,
+    cwd: &Path,
+    policy: &GuardrailPolicy,
+    uid: u32,
+) -> Verdict {
+    let _guard = ExecutionUidGuard::enter(uid);
+    evaluate_at_with_policy(input, cwd, policy)
+}
+
 pub fn evaluate_at_with_policy(input: &str, cwd: &Path, policy: &GuardrailPolicy) -> Verdict {
     let s = input.trim();
     if s.is_empty() {
@@ -326,7 +362,13 @@ pub fn evaluate_at_with_policy(input: &str, cwd: &Path, policy: &GuardrailPolicy
             )) {
                 return v;
             }
-            break;
+            // Under a partial policy with other categories still active,
+            // leaving remaining queued commands unanalyzed must fail closed.
+            return Verdict::block(
+                "RULE_ANALYSIS_LIMIT_EXCEEDED",
+                "analysis",
+                "Command segment limit exceeded; remaining commands cannot be safely analyzed under active guardrail categories",
+            );
         }
         count += 1;
         let c = q.remove(0);

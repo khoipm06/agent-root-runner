@@ -494,7 +494,9 @@ fn guardrails_fail_closed_on_opaque_scripts_and_path_alias_changes() {
 
     let target_bin = temporary.join("target-bin");
     fs::create_dir(&target_bin).unwrap();
-    let runner_source = temporary.join("runner-source");
+    let source_dir = temporary.join("source-bin");
+    fs::create_dir(&source_dir).unwrap();
+    let runner_source = source_dir.join("mutator");
     let runner_marker = temporary.join("target-directory-marker");
     fs::write(
         &runner_source,
@@ -743,4 +745,37 @@ fn guardrail_policy_supports_danger_mode_normalization_and_granular_toggles() {
     assert!(evaluate_at_with_policy("rm -rf /", Path::new("/"), &normalized).allowed);
     assert!(evaluate_at_with_policy("chmod 777 /etc/shadow", Path::new("/"), &normalized).allowed);
     assert!(evaluate_at_with_policy(":(){ :|:& };:", Path::new("/"), &normalized).allowed);
+
+    // Partial policy with only `resource` disabled must still fail closed when
+    // the analysis segment budget is exceeded rather than returning allow for
+    // remaining unchecked commands.
+    let mut resource_off = GuardrailPolicy::default();
+    resource_off.disabled_categories.insert("resource".into());
+    let mut long_chain = String::from("true");
+    for _ in 0..520 {
+        long_chain.push_str("; true");
+    }
+    long_chain.push_str("; rm -rf /");
+    let partial_limit = evaluate_at_with_policy(&long_chain, Path::new("/"), &resource_off);
+    assert!(
+        !partial_limit.allowed,
+        "partial policy must fail closed past analysis segment limit: {partial_limit:?}"
+    );
+    assert_eq!(partial_limit.rule, Some("RULE_ANALYSIS_LIMIT_EXCEEDED"));
+    // Explicit Dangerous Mode still skips all analysis.
+    assert!(evaluate_at_with_policy(&long_chain, Path::new("/"), &normalized).allowed);
+}
+
+#[test]
+fn root_context_dry_run_flags_writable_parent_even_when_unprivileged() {
+    let verdict = evaluate_at_with_policy_as_uid(
+        "touch /tmp/arr-dryrun-probe",
+        Path::new("/"),
+        &GuardrailPolicy::default(),
+        0,
+    );
+    assert!(
+        !verdict.allowed,
+        "production root dry-run must reject root mutations in /tmp: {verdict:?}"
+    );
 }

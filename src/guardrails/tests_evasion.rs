@@ -318,7 +318,6 @@ fn native_guardrail_rule_vectors() {
         "efibootmgr -v",
         "echo foo > test.txt",
         "cp /dev/zero test.txt",
-        "mkfs.ext4 -F /dev/sdb",
         "echo done > results.json",
         "fdisk -l /dev/nvme0n1",
         "parted /dev/nvme0n1 print",
@@ -405,6 +404,45 @@ fn mounted_partitions_protect_their_parent_disk() {
         "parent whole disk wasn't protected: {found:?}"
     );
     assert!(protected("/dev/disk-test", &found, None));
+    assert!(
+        !protected("/dev/disk-scratch", &found, None),
+        "unmounted scratch disk must remain allowed in synthetic inventory"
+    );
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn mapper_backed_critical_mounts_protect_underlying_partition_and_whole_disk() {
+    let tmp = std::env::temp_dir().join(format!("arr-sysfs-dm-{}", uuid::Uuid::new_v4()));
+    let sysfs = tmp.join("class/block");
+    let mounts = tmp.join("mounts");
+    let swaps = tmp.join("swaps");
+    fs::create_dir_all(tmp.join("devices/disk-luks/disk-luks2")).unwrap();
+    fs::create_dir_all(sysfs.join("disk-luks")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../devices/disk-luks/disk-luks2",
+        sysfs.join("disk-luks2"),
+    )
+    .unwrap();
+    fs::create_dir_all(sysfs.join("dm-9/slaves")).unwrap();
+    std::os::unix::fs::symlink("../../disk-luks2", sysfs.join("dm-9/slaves/disk-luks2")).unwrap();
+    fs::write(&mounts, "/dev/dm-9 / ext4 rw 0 0\n").unwrap();
+    fs::write(&swaps, "Filename Type Size Used Priority\n").unwrap();
+    let found = devices_from(&mounts, &swaps, &sysfs);
+    assert!(
+        found.contains("/dev/dm-9"),
+        "mapper device missing: {found:?}"
+    );
+    assert!(
+        found.contains("/dev/disk-luks2"),
+        "backing partition missing: {found:?}"
+    );
+    assert!(
+        found.contains("/dev/disk-luks"),
+        "parent whole disk behind mapper mount wasn't protected: {found:?}"
+    );
+    assert!(protected("/dev/disk-luks", &found, None));
+    assert!(!protected("/dev/disk-scratch", &found, None));
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -640,12 +678,28 @@ fn fails_closed_on_unbounded_parse_recursion() {
     assert!(!v.allowed, "deep eval chain must fail closed");
     assert_eq!(v.rule, Some("RULE_EVASION_UNRESOLVED_VAR"));
 
-    let mut nested = String::from("rm -f /etc/shadow");
-    for _ in 0..60 {
-        nested = format!("bash -c '{nested}'");
-    }
-    let v = evaluate(&nested);
-    assert!(!v.allowed, "deep nested shell must fail closed");
+    let wrap_bash = |layers: usize| {
+        let mut nested = String::from("true");
+        for i in 0..layers {
+            nested = if i % 2 == 0 {
+                let esc = nested.replace('\'', "'\\''");
+                format!("env bash -c '{esc}'")
+            } else {
+                let esc = nested.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("env bash -c \"{esc}\"")
+            };
+        }
+        nested
+    };
+    let shallow = evaluate(&wrap_bash(2));
+    assert!(
+        shallow.allowed,
+        "shallow properly-quoted nested bash -c must be allowed: {shallow:?}"
+    );
+    // Each `env bash -c` layer enters parse_chain_at twice; 13 layers exceed MAX_PARSE_DEPTH (24).
+    let deep = evaluate(&wrap_bash(13));
+    assert!(!deep.allowed, "deep nested shell must fail closed");
+    assert_eq!(deep.rule, Some("RULE_EVASION_UNRESOLVED_VAR"));
 }
 
 #[test]

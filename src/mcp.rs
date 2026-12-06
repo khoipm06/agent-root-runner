@@ -1,6 +1,11 @@
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread;
 use std::time::Duration;
 
 use crate::VERSION;
@@ -9,6 +14,7 @@ use crate::rpc::{read_limited_line_with, resolve_socket, rpc, rpc_error, rpc_res
 // Cap for MCP stdio request lines; the daemon rejects anything above
 // MAX_BUFFER anyway, so forwarding larger lines is pure waste.
 const MAX_MCP_LINE: usize = 12 * 1024 * 1024;
+const MAX_CONCURRENT_MCP_CALLS: usize = 16;
 
 pub fn shell_join(argv: &[String]) -> String {
     argv.iter()
@@ -81,12 +87,41 @@ pub fn strip_leading_sudo(cmd: &str) -> &str {
     rest
 }
 
+enum McpAction {
+    Ignore,
+    Immediate(Value),
+    ToolCall {
+        id: Value,
+        params: Map<String, Value>,
+    },
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn write_mcp_response<W: Write>(writer: &Mutex<W>, response: &Value) -> Result<(), String> {
+    let mut output = writer
+        .lock()
+        .map_err(|_| "MCP output writer mutex poisoned".to_string())?;
+    serde_json::to_writer(&mut *output, response).map_err(|e| e.to_string())?;
+    output.write_all(b"\n").map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())
+}
+
 pub fn mcp(socket: Option<&Path>) -> Result<i32, String> {
+    let resolved_socket = Arc::new(resolve_socket(socket));
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
     let mut input = stdin.lock();
+    let writer = Arc::new(Mutex::new(io::stdout()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+
     loop {
+        reap_finished_workers(&mut workers);
         let line = match read_limited_line_with(&mut input, MAX_MCP_LINE) {
             Ok(Some(line)) => line,
             Ok(None) => break,
@@ -97,48 +132,115 @@ pub fn mcp(socket: Option<&Path>) -> Result<i32, String> {
                     format!("Invalid Request: Line length exceeded limit ({MAX_MCP_LINE} bytes)"),
                     None,
                 );
-                writeln!(output, "{response}").map_err(|e| e.to_string())?;
-                output.flush().map_err(|e| e.to_string())?;
+                write_mcp_response(&writer, &response)?;
                 continue;
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                for handle in workers {
+                    let _ = handle.join();
+                }
+                return Err(e.to_string());
+            }
         };
         let text = String::from_utf8_lossy(&line);
-        let path = resolve_socket(socket);
-        if let Some(response) = mcp_handle_line(text.trim(), &path) {
-            serde_json::to_writer(&mut output, &response).map_err(|e| e.to_string())?;
-            output.write_all(b"\n").map_err(|e| e.to_string())?;
-            output.flush().map_err(|e| e.to_string())?;
+        match classify_mcp_line(text.trim()) {
+            McpAction::Ignore => {}
+            McpAction::Immediate(response) => {
+                write_mcp_response(&writer, &response)?;
+            }
+            McpAction::ToolCall { id, params } => {
+                let prev = in_flight.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_CONCURRENT_MCP_CALLS {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let busy = rpc_error(
+                        id,
+                        -32000,
+                        format!(
+                            "Too many concurrent MCP tool calls (limit {MAX_CONCURRENT_MCP_CALLS}); retry shortly"
+                        ),
+                        Some(json!({"reason":"MCP_BUSY"})),
+                    );
+                    write_mcp_response(&writer, &busy)?;
+                    continue;
+                }
+                let sock = Arc::clone(&resolved_socket);
+                let out = Arc::clone(&writer);
+                let in_flight_worker = Arc::clone(&in_flight);
+                let call_id = id.clone();
+                match thread::Builder::new()
+                    .name("arr-mcp-call".into())
+                    .spawn(move || {
+                        let _guard = InFlightGuard(in_flight_worker);
+                        let response = mcp_call(call_id, &params, &sock);
+                        let _ = write_mcp_response(&out, &response);
+                    }) {
+                    Ok(handle) => workers.push(handle),
+                    Err(err) => {
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let resp = rpc_error(
+                            id,
+                            -32603,
+                            format!("Cannot spawn MCP tool worker: {err}"),
+                            None,
+                        );
+                        write_mcp_response(&writer, &resp)?;
+                    }
+                }
+            }
         }
+    }
+    for handle in workers {
+        let _ = handle.join();
     }
     Ok(0)
 }
 
+fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let handle = workers.swap_remove(i);
+            let _ = handle.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Handle one MCP stdio line, returning the JSON-RPC response to emit, or
 /// `None` for blank lines and notifications (which are never answered).
+#[cfg(test)]
 pub fn mcp_handle_line(line: &str, socket: &Path) -> Option<Value> {
+    match classify_mcp_line(line) {
+        McpAction::Ignore => None,
+        McpAction::Immediate(response) => Some(response),
+        McpAction::ToolCall { id, params } => Some(mcp_call(id, &params, socket)),
+    }
+}
+
+fn classify_mcp_line(line: &str) -> McpAction {
     if line.is_empty() {
-        return None;
+        return McpAction::Ignore;
     }
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error", None)),
+        Err(_) => return McpAction::Immediate(rpc_error(Value::Null, -32700, "Parse error", None)),
     };
     let notification = req.get("id").is_none();
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = req["method"].as_str() else {
         if !notification {
-            return Some(rpc_error(
+            return McpAction::Immediate(rpc_error(
                 id,
                 -32600,
                 "Invalid Request: missing method",
                 None,
             ));
         }
-        return None;
+        return McpAction::Ignore;
     };
     if method.starts_with("notifications/") {
-        return None;
+        return McpAction::Ignore;
     }
     let params = match req.get("params") {
         None | Some(Value::Null) => Map::new(),
@@ -146,18 +248,21 @@ pub fn mcp_handle_line(line: &str, socket: &Path) -> Option<Value> {
             Some(params) => params.clone(),
             None => {
                 if !notification {
-                    return Some(rpc_error(
+                    return McpAction::Immediate(rpc_error(
                         id,
                         -32602,
                         "Invalid params: expected an object",
                         None,
                     ));
                 }
-                return None;
+                return McpAction::Ignore;
             }
         },
     };
-    let response = match method {
+    if notification {
+        return McpAction::Ignore;
+    }
+    match method {
         "initialize" => {
             let requested = params
                 .get("protocolVersion")
@@ -168,31 +273,21 @@ pub fn mcp_handle_line(line: &str, socket: &Path) -> Option<Value> {
             } else {
                 "2024-11-05"
             };
-            Some(rpc_result(
+            McpAction::Immediate(rpc_result(
                 id,
                 json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"agent-root-runner","version":VERSION}}),
             ))
         }
-        "tools/list" => Some(rpc_result(id, tools_schema())),
-        "ping" => Some(rpc_result(id, json!({"pong":true}))),
-        "tools/call" => Some(mcp_call(id, &params, socket)),
-        _ => {
-            if notification {
-                None
-            } else {
-                Some(rpc_error(
-                    id,
-                    -32601,
-                    format!("Method not found: {method}"),
-                    None,
-                ))
-            }
-        }
-    };
-    if notification {
-        return None;
+        "tools/list" => McpAction::Immediate(rpc_result(id, tools_schema())),
+        "ping" => McpAction::Immediate(rpc_result(id, json!({"pong":true}))),
+        "tools/call" => McpAction::ToolCall { id, params },
+        _ => McpAction::Immediate(rpc_error(
+            id,
+            -32601,
+            format!("Method not found: {method}"),
+            None,
+        )),
     }
-    response
 }
 
 pub fn tools_schema() -> Value {

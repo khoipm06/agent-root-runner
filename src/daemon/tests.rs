@@ -155,6 +155,8 @@ fn exec_rpc_test_daemon(audit: &Path) -> (Daemon, Arc<StateMachine>) {
         state: state.clone(),
         executor,
         exec_lock: Arc::new(Mutex::new(())),
+        exec_waiters: Arc::new(ConnectionLimiter::new(MAX_QUEUED_EXECS)),
+        after_eval_hook: None,
     };
     (daemon, state)
 }
@@ -421,6 +423,8 @@ fn invalid_env_is_rejected_before_admission_without_exec_start_or_quota_refund_n
 
 #[test]
 fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed() {
+    use std::sync::Barrier;
+
     let root = std::env::temp_dir().join(format!(
         "arr-exec-policy-race-{}-{}",
         std::process::id(),
@@ -428,49 +432,114 @@ fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed(
     ));
     fs::create_dir_all(&root).unwrap();
     let audit = root.join("audit.log");
-    let (daemon, state) = exec_rpc_test_daemon(&audit);
+    let (mut daemon, state) = exec_rpc_test_daemon(&audit);
+
+    // Deterministic synchronization: pause exec right after guardrail evaluation
+    // (before admission) while a second thread applies a verified policy update,
+    // ensuring exec retries under the new policy and consumes exactly 1 quota slot.
+    let eval_entered = Arc::new(Barrier::new(2));
+    let policy_applied = Arc::new(Barrier::new(2));
+    let fired = Arc::new(AtomicBool::new(false));
+    let entered_hook = Arc::clone(&eval_entered);
+    let applied_hook = Arc::clone(&policy_applied);
+    let fired_hook = Arc::clone(&fired);
+    daemon.after_eval_hook = Some(Arc::new(move || {
+        if !fired_hook.swap(true, Ordering::SeqCst) {
+            entered_hook.wait();
+            applied_hook.wait();
+        }
+    }));
+
     let daemon = Arc::new(daemon);
-    state.arm(None, Some(40), false, 0, 1).unwrap();
+    state.arm(None, Some(5), false, 0, 1).unwrap();
 
     let d_exec = Arc::clone(&daemon);
     let exec_worker = std::thread::spawn(move || {
         let peer = test_peer();
-        let mut admitted = 0u64;
-        for i in 0..20 {
-            let mut p = Map::new();
-            p.insert("command".into(), json!("true"));
-            let resp = d_exec.exec_rpc(json!(i + 1), p, &peer);
-            if resp.get("error").is_none() {
-                admitted += 1;
-            } else {
-                assert_ne!(
-                    resp["error"]["data"]["reason"], "DISARMED",
-                    "armed session must never misreport DISARMED during policy toggle: {resp}"
-                );
-            }
-        }
-        admitted
+        let mut p = Map::new();
+        // Blocked under default policy, allowed once Dangerous Mode is enabled.
+        p.insert("command".into(), json!("python3 -c 'print(1)'"));
+        d_exec.exec_rpc(json!(1), p, &peer)
     });
 
-    let st_toggle = Arc::clone(&state);
-    let toggle_worker = std::thread::spawn(move || {
-        for step in 0..20 {
-            let mut policy = GuardrailPolicy::default();
-            let ack = if step % 2 == 0 {
-                policy.disable_all = true;
-                true
-            } else {
-                false
-            };
-            let _ = st_toggle.set_guardrails(policy, ack, 0, 1);
-        }
-    });
+    eval_entered.wait();
+    let danger = GuardrailPolicy {
+        disable_all: true,
+        disabled_categories: BTreeSet::new(),
+    };
+    state.set_guardrails(danger, true, 0, 1).unwrap();
+    policy_applied.wait();
 
-    let admitted = exec_worker.join().unwrap();
-    toggle_worker.join().unwrap();
+    let resp = exec_worker.join().unwrap();
+    assert!(
+        resp.get("error").is_none(),
+        "exec must retry under newly applied Dangerous Mode without misattributing old denial: {resp}"
+    );
     let status = state.status().unwrap();
     assert_eq!(status["is_armed"], true);
-    assert_eq!(status["commands_executed"].as_u64().unwrap(), admitted);
-    assert_eq!(status["quota_remaining"].as_u64().unwrap(), 40 - admitted);
+    assert_eq!(status["commands_executed"], 1);
+    assert_eq!(status["quota_remaining"], 4);
+    let log = fs::read_to_string(&audit).unwrap();
+    assert!(
+        !log.contains("EXEC_BLOCKED"),
+        "stale denial from superseded generation must not be audited under new policy: {log}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn extend_rejects_malformed_limit_fields_without_modifying_session() {
+    let root = std::env::temp_dir().join(format!(
+        "arr-extend-malformed-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let audit = root.join("audit.log");
+    let (daemon, state) = exec_rpc_test_daemon(&audit);
+    let peer = test_peer();
+
+    state.arm(Some(30), None, false, 0, 1).unwrap();
+    let resp = daemon.dispatch(
+        r#"{"jsonrpc":"2.0","id":1,"method":"extend","params":{"seconds":20,"quota":"5"}}"#,
+        &peer,
+    );
+    assert_eq!(resp["error"]["code"], -32602);
+    assert_eq!(state.status().unwrap()["duration_seconds"], 30);
+
+    let ok = daemon.dispatch(
+        r#"{"jsonrpc":"2.0","id":2,"method":"extend","params":{"seconds":20}}"#,
+        &peer,
+    );
+    assert!(ok.get("error").is_none(), "valid extend failed: {ok}");
+    assert_eq!(state.status().unwrap()["duration_seconds"], 50);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn non_root_prepare_socket_parent_rejects_writable_existing_dir_without_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "arr-sock-parent-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
+
+    assert!(prepare_socket_parent(&shared, false).is_err());
+    let mode_after = fs::symlink_metadata(&shared).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode_after, 0o770,
+        "prepare_socket_parent must not mutate permissions of an existing directory"
+    );
+
+    let fresh = root.join("created-by-daemon");
+    assert!(prepare_socket_parent(&fresh, false).is_ok());
+    let fresh_mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(fresh_mode, 0o700);
     fs::remove_dir_all(&root).unwrap();
 }

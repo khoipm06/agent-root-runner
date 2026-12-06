@@ -175,13 +175,25 @@ pub fn daemon_error_exit(code: i64) -> i32 {
     }
 }
 
+/// Read a bounded JSON-RPC line for daemon client connections that close
+/// immediately on oversized frames (no draining wait for a trailing newline).
 pub fn read_limited_line<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    read_limited_line_with(reader, MAX_BUFFER)
+    read_limited_line_mode(reader, MAX_BUFFER, false)
 }
 
+/// Read a bounded JSON-RPC line and resynchronize past the trailing newline on
+/// overflow so long-lived stdio framing (e.g. MCP) can process subsequent frames.
 pub fn read_limited_line_with<R: BufRead>(
     reader: &mut R,
     limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    read_limited_line_mode(reader, limit, true)
+}
+
+fn read_limited_line_mode<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    resync_to_newline: bool,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
@@ -201,7 +213,7 @@ pub fn read_limited_line_with<R: BufRead>(
         line.extend_from_slice(&buf[..n]);
         reader.consume(n);
         if line.len() > limit {
-            if line.last() != Some(&b'\n') {
+            if resync_to_newline && line.last() != Some(&b'\n') {
                 let _ = discard_until_newline(reader);
             }
             return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
@@ -387,5 +399,25 @@ mod tests {
         assert_eq!(select_client_socket(&sys_sock, &user_sock), sys_sock);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_line_reader_rejects_oversized_without_draining_stream() {
+        let mut data = vec![b'x'; 200];
+        data.extend_from_slice(b"TAIL\nnext\n");
+        let mut cursor = io::Cursor::new(data.clone());
+        let err = read_limited_line_mode(&mut cursor, 64, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Must stop immediately without draining past the newline.
+        assert!(
+            (cursor.position() as usize) < data.len(),
+            "daemon reader must not drain oversized line until newline"
+        );
+
+        let mut cursor2 = io::Cursor::new(data);
+        let err2 = read_limited_line_with(&mut cursor2, 64).unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        let next = read_limited_line_with(&mut cursor2, 64).unwrap().unwrap();
+        assert_eq!(next, b"next\n");
     }
 }

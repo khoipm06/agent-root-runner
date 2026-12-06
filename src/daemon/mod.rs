@@ -26,6 +26,7 @@ use crate::state::StateMachine;
 
 pub const MAX_COMMAND: usize = 65_536;
 const MAX_CLIENTS: usize = 256;
+const MAX_QUEUED_EXECS: usize = 32;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -43,6 +44,9 @@ pub(crate) struct Daemon {
     pub(crate) state: Arc<StateMachine>,
     pub(crate) executor: Arc<Executor>,
     pub(crate) exec_lock: Arc<Mutex<()>>,
+    pub(crate) exec_waiters: Arc<ConnectionLimiter>,
+    #[cfg(test)]
+    pub(crate) after_eval_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub fn run_daemon(
@@ -92,6 +96,9 @@ pub fn run_daemon(
         state: state.clone(),
         executor,
         exec_lock: Arc::new(Mutex::new(())),
+        exec_waiters: Arc::new(ConnectionLimiter::new(MAX_QUEUED_EXECS)),
+        #[cfg(test)]
+        after_eval_hook: None,
     });
     audit
         .event(
@@ -264,8 +271,30 @@ impl Daemon {
             }
             "arm" => self.arm_rpc(id, params, p),
             "extend" => {
-                let seconds = params.get("seconds").and_then(Value::as_u64);
-                let quota = params.get("quota").and_then(Value::as_u64);
+                let seconds = match params.get("seconds") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) if n.as_u64().is_some() => n.as_u64(),
+                    _ => {
+                        return rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: seconds must be a positive integer",
+                            Some(json!({"reason":"INVALID_PARAMS"})),
+                        );
+                    }
+                };
+                let quota = match params.get("quota") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) if n.as_u64().is_some() => n.as_u64(),
+                    _ => {
+                        return rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: quota must be a positive integer",
+                            Some(json!({"reason":"INVALID_PARAMS"})),
+                        );
+                    }
+                };
                 match self.state.extend(seconds, quota, p.uid, p.pid) {
                     Ok(result) => rpc_result(id, result),
                     Err(error) => rpc_error(
@@ -306,10 +335,38 @@ impl Daemon {
             Ok(v) => v,
             Err(err_resp) => return err_resp,
         };
-        match self
-            .state
-            .set_guardrails(policy, acknowledge_risk, p.uid, p.pid)
-        {
+        let expected_session_id = match pms.get("expected_session_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: expected_session_id must be a string",
+                    Some(json!({"reason":"INVALID_PARAMS"})),
+                );
+            }
+        };
+        let expected_generation = match pms.get("expected_generation") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) if n.as_u64().is_some() => n.as_u64(),
+            _ => {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: expected_generation must be an unsigned integer",
+                    Some(json!({"reason":"INVALID_PARAMS"})),
+                );
+            }
+        };
+        match self.state.set_guardrails_checked(
+            policy,
+            acknowledge_risk,
+            expected_session_id,
+            expected_generation,
+            p.uid,
+            p.pid,
+        ) {
             Ok(v) => rpc_result(id, v),
             Err(e) => rpc_error(id, e.code, e.message, e.reason.map(|r| json!({"reason":r}))),
         }
@@ -504,6 +561,16 @@ impl Daemon {
         if let Some(message) = rejected {
             return admit_error(id, message);
         }
+        let Some(_exec_waiter) = self.exec_waiters.try_acquire() else {
+            return rpc_error(
+                id,
+                -32000,
+                format!(
+                    "Server busy: more than {MAX_QUEUED_EXECS} exec requests already queued; retry shortly"
+                ),
+                Some(json!({"reason":"EXEC_QUEUE_FULL"})),
+            );
+        };
         let _exec = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         let rejected = match self
             .state
@@ -552,16 +619,20 @@ impl Daemon {
                 &resolved_workdir.path,
                 &active_policy,
             );
+            #[cfg(test)]
+            if let Some(hook) = &self.after_eval_hook {
+                hook();
+            }
             if !verdict.allowed {
                 let rule = verdict.rule.unwrap_or("RULE_GUARDRAIL");
                 let reason = verdict.reason;
                 let category = verdict.category;
-                if let Err(error) = self.state.audit_event(
-                    "EXEC_BLOCKED",
-                    Some(p.pid),
-                    Some(p.uid),
-                    Some(p.gid),
-                    Some(&p.comm),
+                match self.state.audit_blocked_if_generation(
+                    policy_gen,
+                    p.pid,
+                    p.uid,
+                    p.gid,
+                    &p.comm,
                     object(&[
                         ("command", json!(command)),
                         ("decision", json!("GUARDRAIL_BLOCKED")),
@@ -574,19 +645,34 @@ impl Daemon {
                         ),
                     ]),
                 ) {
-                    return rpc_error(
-                        id,
-                        -32603,
-                        format!("Internal audit error: {error}"),
-                        Some(json!({"reason":"AUDIT_FAILURE"})),
-                    );
+                    Ok(true) => {
+                        return rpc_error(
+                            id,
+                            -32002,
+                            format!("Destabilization guardrail violation: {reason}"),
+                            Some(json!({"rule":rule,"reason":reason,"category":category})),
+                        );
+                    }
+                    Ok(false) => {
+                        if attempt == 0 {
+                            attempt += 1;
+                            continue;
+                        }
+                        return admit_error(
+                            id,
+                            "Session or guardrail policy changed concurrently; retry command."
+                                .into(),
+                        );
+                    }
+                    Err(error) => {
+                        return rpc_error(
+                            id,
+                            -32603,
+                            format!("Internal audit error: {error}"),
+                            Some(json!({"reason":"AUDIT_FAILURE"})),
+                        );
+                    }
                 }
-                return rpc_error(
-                    id,
-                    -32002,
-                    format!("Destabilization guardrail violation: {reason}"),
-                    Some(json!({"rule":rule,"reason":reason,"category":category})),
-                );
             }
             match self.state.admit_with_generation(
                 p.pid,
@@ -611,26 +697,40 @@ impl Daemon {
         let mut start_data =
             object(&[("command", json!(command)), ("decision", json!("ADMITTED"))]);
         tag_policy_bypass(&admission.policy, &mut start_data);
-        if let Err(error) = self.state.audit_event(
-            "EXEC_START",
-            Some(p.pid),
-            Some(p.uid),
-            Some(p.gid),
-            Some(&p.comm),
-            start_data,
-        ) {
-            return rpc_error(
-                id,
-                -32603,
-                format!("Internal audit error: {error}"),
-                Some(json!({"reason":"AUDIT_FAILURE"})),
-            );
-        }
+        let start_emitted = match self
+            .state
+            .audit_exec_start(p.pid, p.uid, p.gid, &p.comm, start_data)
+        {
+            Ok(emitted) => emitted,
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    -32603,
+                    format!("Internal audit error: {error}"),
+                    Some(json!({"reason":"AUDIT_FAILURE"})),
+                );
+            }
+        };
         match self
             .executor
             .execute(&command, effective, &resolved_workdir, env, &admission)
         {
             Err(e) => {
+                if start_emitted
+                    && matches!(e, executor::ExecError::AdmissionInvalid(_))
+                    && let Err(audit_error) = self
+                        .state
+                        .audit_exec_aborted(p.pid, p.uid, p.gid, &p.comm, &command)
+                {
+                    return rpc_error(
+                        id,
+                        -32603,
+                        format!(
+                            "Execution aborted before start and could not be audited: {audit_error}"
+                        ),
+                        Some(json!({"reason":"AUDIT_FAILURE"})),
+                    );
+                }
                 if let Err(audit_error) = self.state.refund_quota() {
                     return rpc_error(
                         id,

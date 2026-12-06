@@ -23,6 +23,10 @@ pub enum GuardrailsCmd {
             help = "Accept full responsibility for skipping guardrails non-interactively"
         )]
         accept_risk: bool,
+        #[arg(long, help = "Bind the update to a specific active ARM session ID")]
+        session_id: Option<String>,
+        #[arg(long, help = "Bind the update to a specific policy/session revision")]
+        generation: Option<u64>,
     },
     #[command(about = "Restore all guardrails on the active session immediately")]
     Reset,
@@ -39,6 +43,10 @@ pub enum GuardrailsCmd {
             help = "Accept full responsibility for disabling guardrails non-interactively"
         )]
         accept_risk: bool,
+        #[arg(long, help = "Bind the update to a specific active ARM session ID")]
+        session_id: Option<String>,
+        #[arg(long, help = "Bind the update to a specific policy/session revision")]
+        generation: Option<u64>,
     },
     #[command(about = "Re-enable specific guardrail categories on the active session")]
     Enable {
@@ -48,6 +56,10 @@ pub enum GuardrailsCmd {
             help = "Guardrail category IDs to re-enable"
         )]
         categories: Vec<String>,
+        #[arg(long, help = "Bind the update to a specific active ARM session ID")]
+        session_id: Option<String>,
+        #[arg(long, help = "Bind the update to a specific policy/session revision")]
+        generation: Option<u64>,
     },
     #[command(about = "Declaratively set the guardrail policy on the active session")]
     Set {
@@ -64,6 +76,10 @@ pub enum GuardrailsCmd {
             help = "Accept full responsibility for disabling guardrails non-interactively"
         )]
         accept_risk: bool,
+        #[arg(long, help = "Bind the update to a specific active ARM session ID")]
+        session_id: Option<String>,
+        #[arg(long, help = "Bind the update to a specific policy/session revision")]
+        generation: Option<u64>,
     },
     #[command(
         about = "Dry-run check a command against guardrails locally without executing it (exits 0 or 126)"
@@ -102,6 +118,28 @@ pub fn validate_category_list(categories: &[String]) -> Result<Vec<String>, Stri
         }
     }
     Ok(set.into_iter().collect())
+}
+
+pub fn policy_risk_scope(policy: &GuardrailPolicy) -> String {
+    let mut effective = policy.clone();
+    effective.normalize();
+    if effective.disable_all {
+        return "Dangerous Mode (skip all 13 guardrail categories, environment variable blacklist, and child rlimits)"
+            .to_string();
+    }
+    let cats: Vec<&str> = effective
+        .disabled_categories
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut scope = format!("Disable categories: {}", cats.join(", "));
+    if effective.bypasses_rlimits() {
+        scope.push_str("; also disables child resource limits (RLIMIT_*)");
+    }
+    if effective.bypasses_env_blacklist() {
+        scope.push_str("; also disables environment variable blacklist (except PATH/BASH_ENV/ENV)");
+    }
+    scope
 }
 
 pub fn confirm_guardrail_risk(accept_risk: bool, scope: &str) -> Result<(), String> {
@@ -230,7 +268,9 @@ fn check_cli(
     }
 
     let cwd_path = std::fs::canonicalize(workdir).unwrap_or_else(|_| Path::new(workdir).into());
-    let verdict = guardrails::evaluate_at_with_policy(&raw_cmd, &cwd_path, &policy);
+    // Dry-run matches the production root daemon identity even when invoked
+    // unprivileged, so root-only path and executable trust checks are surfaced.
+    let verdict = guardrails::evaluate_at_with_policy_as_uid(&raw_cmd, &cwd_path, &policy, 0);
     if json_out {
         let payload = json!({
             "allowed": verdict.allowed,
@@ -283,12 +323,23 @@ fn dispatch_daemon_guardrails(socket: &Path, cmd: GuardrailsCmd) -> Result<i32, 
             }
             Ok(0)
         }
-        GuardrailsCmd::DisableAll { accept_risk } => {
-            confirm_guardrail_risk(accept_risk, "Dangerous Mode (skip all guardrails)")?;
+        GuardrailsCmd::DisableAll {
+            accept_risk,
+            session_id,
+            generation,
+        } => {
+            let (bound_sid, bound_gen) =
+                resolve_session_binding(socket, session_id, generation, !accept_risk)?;
+            let policy = GuardrailPolicy {
+                disable_all: true,
+                disabled_categories: BTreeSet::new(),
+            };
+            confirm_guardrail_risk(accept_risk, &policy_risk_scope(&policy))?;
             let mut p = Map::new();
             p.insert("disable_all".into(), json!(true));
             p.insert("disabled_categories".into(), json!(Vec::<String>::new()));
             p.insert("acknowledge_risk".into(), json!(true));
+            insert_expected_binding(&mut p, bound_sid.as_deref(), bound_gen);
             apply_guardrails_rpc(socket, p)
         }
         GuardrailsCmd::Reset => {
@@ -302,26 +353,37 @@ fn dispatch_daemon_guardrails(socket: &Path, cmd: GuardrailsCmd) -> Result<i32, 
             danger_mode,
             disabled,
             accept_risk,
+            session_id,
+            generation,
         } => {
             let cleaned = validate_category_list(&disabled)?;
-            let has_bypass = danger_mode || !cleaned.is_empty();
+            let mut effective = GuardrailPolicy {
+                disable_all: danger_mode,
+                disabled_categories: cleaned.iter().cloned().collect(),
+            };
+            effective.normalize();
+            let has_bypass = effective.has_any_bypass();
+            let (bound_sid, bound_gen) = resolve_session_binding(
+                socket,
+                session_id,
+                generation,
+                has_bypass && !accept_risk,
+            )?;
             if has_bypass {
-                let scope = if danger_mode {
-                    "Dangerous Mode (skip all guardrails)".to_string()
-                } else {
-                    format!("Disable categories: {}", cleaned.join(", "))
-                };
-                confirm_guardrail_risk(accept_risk, &scope)?;
+                confirm_guardrail_risk(accept_risk, &policy_risk_scope(&effective))?;
             }
             let mut p = Map::new();
             p.insert("disable_all".into(), json!(danger_mode));
             p.insert("disabled_categories".into(), json!(cleaned));
             p.insert("acknowledge_risk".into(), json!(has_bypass));
+            insert_expected_binding(&mut p, bound_sid.as_deref(), bound_gen);
             apply_guardrails_rpc(socket, p)
         }
         GuardrailsCmd::Disable {
             categories,
             accept_risk,
+            session_id,
+            generation,
         } => {
             let requested = validate_category_list(&categories)?;
             if requested.is_empty() {
@@ -338,6 +400,15 @@ fn dispatch_daemon_guardrails(socket: &Path, cmd: GuardrailsCmd) -> Result<i32, 
                 eprintln!("Error: {msg}");
                 return Ok(daemon_error_exit(err["code"].as_i64().unwrap_or(-32603)));
             }
+            if current["result"]["is_armed"].as_bool() != Some(true) {
+                eprintln!(
+                    "Error: No active ARM session; guardrail overrides are session-scoped. Arm the daemon first."
+                );
+                return Ok(2);
+            }
+            let bound_sid =
+                session_id.or_else(|| current["result"]["session_id"].as_str().map(str::to_string));
+            let bound_gen = generation.or_else(|| current["result"]["generation"].as_u64());
             let was_danger = current["result"]["danger_mode"].as_bool().unwrap_or(false);
             let mut set: BTreeSet<String> = if was_danger {
                 GUARDRAIL_CATEGORIES
@@ -357,25 +428,25 @@ fn dispatch_daemon_guardrails(socket: &Path, cmd: GuardrailsCmd) -> Result<i32, 
             for c in requested {
                 set.insert(c);
             }
-            let all_disabled = set.len() == GUARDRAIL_CATEGORIES.len();
-            let list: Vec<String> = if all_disabled {
-                Vec::new()
-            } else {
-                set.into_iter().collect()
+            let mut effective = GuardrailPolicy {
+                disable_all: false,
+                disabled_categories: set,
             };
-            let scope = if all_disabled {
-                "Dangerous Mode (skip all guardrails)".to_string()
-            } else {
-                format!("Disable categories: {}", list.join(", "))
-            };
-            confirm_guardrail_risk(accept_risk, &scope)?;
+            effective.normalize();
+            let list: Vec<String> = effective.disabled_categories.iter().cloned().collect();
+            confirm_guardrail_risk(accept_risk, &policy_risk_scope(&effective))?;
             let mut p = Map::new();
-            p.insert("disable_all".into(), json!(all_disabled));
+            p.insert("disable_all".into(), json!(effective.disable_all));
             p.insert("disabled_categories".into(), json!(list));
             p.insert("acknowledge_risk".into(), json!(true));
+            insert_expected_binding(&mut p, bound_sid.as_deref(), bound_gen);
             apply_guardrails_rpc(socket, p)
         }
-        GuardrailsCmd::Enable { categories } => {
+        GuardrailsCmd::Enable {
+            categories,
+            session_id,
+            generation,
+        } => {
             let requested = validate_category_list(&categories)?;
             if requested.is_empty() {
                 return Err("At least one guardrail category must be specified".into());
@@ -391,6 +462,15 @@ fn dispatch_daemon_guardrails(socket: &Path, cmd: GuardrailsCmd) -> Result<i32, 
                 eprintln!("Error: {msg}");
                 return Ok(daemon_error_exit(err["code"].as_i64().unwrap_or(-32603)));
             }
+            if current["result"]["is_armed"].as_bool() != Some(true) {
+                eprintln!(
+                    "Error: No active ARM session; guardrail overrides are session-scoped. Arm the daemon first."
+                );
+                return Ok(2);
+            }
+            let bound_sid =
+                session_id.or_else(|| current["result"]["session_id"].as_str().map(str::to_string));
+            let bound_gen = generation.or_else(|| current["result"]["generation"].as_u64());
             let was_danger = current["result"]["danger_mode"].as_bool().unwrap_or(false);
             let mut set: BTreeSet<String> = if was_danger {
                 GUARDRAIL_CATEGORIES
@@ -416,9 +496,53 @@ fn dispatch_daemon_guardrails(socket: &Path, cmd: GuardrailsCmd) -> Result<i32, 
             p.insert("disable_all".into(), json!(false));
             p.insert("disabled_categories".into(), json!(list));
             p.insert("acknowledge_risk".into(), json!(has_remaining_bypass));
+            insert_expected_binding(&mut p, bound_sid.as_deref(), bound_gen);
             apply_guardrails_rpc(socket, p)
         }
         GuardrailsCmd::Check { .. } => unreachable!(),
+    }
+}
+
+fn resolve_session_binding(
+    socket: &Path,
+    session_id: Option<String>,
+    generation: Option<u64>,
+    fetch_if_missing: bool,
+) -> Result<(Option<String>, Option<u64>), String> {
+    if !fetch_if_missing || (session_id.is_some() && generation.is_some()) {
+        return Ok((session_id, generation));
+    }
+    let current = rpc(
+        socket,
+        "guardrails_status",
+        Map::new(),
+        Duration::from_secs(10),
+    )?;
+    if let Some(err) = current.get("error") {
+        let msg = err["message"].as_str().unwrap_or("Unknown daemon error");
+        return Err(msg.to_string());
+    }
+    if current["result"]["is_armed"].as_bool() != Some(true) {
+        return Err(
+            "No active ARM session; guardrail overrides are session-scoped. Arm the daemon first."
+                .into(),
+        );
+    }
+    let sid = session_id.or_else(|| current["result"]["session_id"].as_str().map(str::to_string));
+    let rev = generation.or_else(|| current["result"]["generation"].as_u64());
+    Ok((sid, rev))
+}
+
+fn insert_expected_binding(
+    params: &mut Map<String, Value>,
+    session_id: Option<&str>,
+    generation: Option<u64>,
+) {
+    if let Some(sid) = session_id {
+        params.insert("expected_session_id".into(), json!(sid));
+    }
+    if let Some(rev) = generation {
+        params.insert("expected_generation".into(), json!(rev));
     }
 }
 

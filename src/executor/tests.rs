@@ -247,3 +247,29 @@ fn danger_mode_bypasses_env_blacklist_while_preserving_syntax_and_nul_safety() {
         Err(ExecError::InvalidEnv(_))
     ));
 }
+
+#[test]
+fn partial_policy_still_rejects_path_and_shell_startup_env_overrides() {
+    let executor = test_executor();
+    let partial = GuardrailPolicy {
+        disable_all: false,
+        disabled_categories: ["evasion".to_string(), "linker".to_string()]
+            .into_iter()
+            .collect(),
+    };
+    assert!(partial.bypasses_env_blacklist());
+    assert!(
+        executor
+            .validate_environment(Some(&json!({"LD_PRELOAD": "/opt/custom.so"})), &partial)
+            .is_ok()
+    );
+    for key in ["PATH", "BASH_ENV", "ENV"] {
+        assert!(
+            matches!(
+                executor.validate_environment(Some(&json!({ key: "/tmp/custom" })), &partial),
+                Err(ExecError::InvalidEnv(_))
+            ),
+            "{key} must remain blocked under partial policies while AST analysis is active"
+        );
+    }
+}

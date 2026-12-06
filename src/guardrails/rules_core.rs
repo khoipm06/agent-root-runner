@@ -13,14 +13,14 @@ use std::{
 
 pub(super) fn analyzed_path(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let path = if let Some(rest) = path.strip_prefix("~/") {
-        let home = if unsafe { libc::geteuid() } == 0 {
+        let home = if effective_execution_uid() == 0 {
             PathBuf::from("/root")
         } else {
             std::env::var_os("HOME").map(PathBuf::from)?
         };
         home.join(rest)
     } else if path == "~" {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_execution_uid() == 0 {
             PathBuf::from("/root")
         } else {
             PathBuf::from(std::env::var_os("HOME")?)
@@ -110,14 +110,14 @@ pub(super) fn absnorm(s: &str, cwd: Option<&Path>) -> String {
 }
 pub(super) fn lexical_absnorm(s: &str, cwd: Option<&Path>) -> String {
     let expanded = if let Some(rest) = s.strip_prefix("~/") {
-        let home = if unsafe { libc::geteuid() } == 0 {
+        let home = if effective_execution_uid() == 0 {
             Some(PathBuf::from("/root"))
         } else {
             std::env::var_os("HOME").map(PathBuf::from)
         };
         home.map(|home| home.join(rest))
     } else if s == "~" {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_execution_uid() == 0 {
             Some(PathBuf::from("/root"))
         } else {
             std::env::var_os("HOME").map(PathBuf::from)
@@ -393,6 +393,11 @@ pub(super) fn devices_from(mounts: &Path, swaps: &Path, sysfs: &Path) -> HashSet
     h
 }
 pub(super) fn adddev(h: &mut HashSet<String>, s: &str, sysfs: &Path) {
+    let mut visited = HashSet::new();
+    adddev_inner(h, s, sysfs, &mut visited);
+}
+
+fn adddev_inner(h: &mut HashSet<String>, s: &str, sysfs: &Path, visited: &mut HashSet<String>) {
     if !s.starts_with("/dev/")
         || [
             "/dev/null",
@@ -418,34 +423,27 @@ pub(super) fn adddev(h: &mut HashSet<String>, s: &str, sysfs: &Path) {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    if nm.is_empty() || !visited.insert(nm.clone()) {
+        return;
+    }
     if let Ok(it) = fs::read_dir(sysfs.join(&nm).join("slaves")) {
         for x in it.flatten() {
             let slave = format!("/dev/{}", x.file_name().to_string_lossy());
-            h.insert(slave.clone());
-            h.insert(
-                fs::canonicalize(&slave)
-                    .unwrap_or_else(|_| PathBuf::from(slave))
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+            adddev_inner(h, &slave, sysfs, visited);
         }
     }
     // A mounted partition protects its containing whole disk as well. In
     // sysfs, a partition's canonical directory is nested under its parent
-    // block device (e.g. .../sda/sda2).
+    // block device (e.g. .../sda/sda2). Recurse so layered devices (e.g.
+    // dm-crypt/LVM over a partition) protect both the partition and the
+    // underlying whole disk.
     if let Ok(real_sysfs) = fs::canonicalize(sysfs.join(&nm))
         && let Some(parent) = real_sysfs.parent().and_then(Path::file_name)
     {
         let parent = parent.to_string_lossy();
         if sysfs.join(parent.as_ref()).exists() {
             let parent_dev = format!("/dev/{parent}");
-            h.insert(parent_dev.clone());
-            h.insert(
-                fs::canonicalize(&parent_dev)
-                    .unwrap_or_else(|_| PathBuf::from(parent_dev))
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+            adddev_inner(h, &parent_dev, sysfs, visited);
         }
     }
 }

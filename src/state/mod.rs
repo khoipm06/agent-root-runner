@@ -1,14 +1,12 @@
 mod helpers;
+pub use self::helpers::ActiveProcess;
 use self::helpers::*;
 
 use crate::audit::{AuditLogger, object};
 use crate::guardrails::GuardrailPolicy;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicI32, Ordering},
-};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::AtomicI32};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
@@ -47,9 +45,12 @@ pub(super) struct Inner {
     /// truthful (F7): an admission invalidated before spawn must not be
     /// recorded as ADMITTED.
     pub(super) last_admit: Option<Admission>,
+    /// Live child process registered while holding `SpawnPermit`.
+    pub(super) active_proc: Option<Arc<ActiveProcess>>,
 }
 pub struct StateMachine {
     pub(super) inner: Mutex<Inner>,
+    #[allow(dead_code)]
     pub(super) pgid: Arc<AtomicI32>,
     pub(super) audit: Arc<AuditLogger>,
     pub(super) allow_user_arm: bool,
@@ -59,11 +60,19 @@ pub struct Admission {
     pub remaining_seconds: Option<f64>,
     pub policy: GuardrailPolicy,
     pub(crate) deadline: Option<Instant>,
+    pub(super) session_id: String,
     pub(super) generation: u64,
     pub(super) final_slot: bool,
 }
 pub struct SpawnPermit<'a> {
     pub(super) _guard: MutexGuard<'a, Inner>,
+}
+impl SpawnPermit<'_> {
+    pub fn register_child(&mut self, pgid: i32) -> Arc<ActiveProcess> {
+        let proc = Arc::new(ActiveProcess::new(pgid));
+        self._guard.active_proc = Some(proc.clone());
+        proc
+    }
 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct AuditPeer<'a> {
@@ -114,6 +123,7 @@ impl StateMachine {
                 generation: 0,
                 in_flight: false,
                 last_admit: None,
+                active_proc: None,
             }),
             pgid,
             audit,
@@ -177,6 +187,12 @@ impl StateMachine {
                 "Cannot extend while a command is executing.",
             ));
         }
+        if g.armed
+            && expired(&g)
+            && let Err(e) = self.transition(&mut g, "TIMEOUT_EXPIRED", "TIMEOUT_LOCK", None)
+        {
+            return Err(RpcError::internal(e));
+        }
         if !g.armed {
             return Err(RpcError::invalid("No active ARM session to extend"));
         }
@@ -193,7 +209,6 @@ impl StateMachine {
                 let new_duration = duration.saturating_add(sec).min(MAX_DURATION_SECONDS);
                 let added = new_duration.saturating_sub(duration);
                 session.duration = Some(new_duration);
-                session.mono += Duration::from_secs(added);
                 (Some(new_duration), added)
             } else {
                 (session.duration, 0)
@@ -247,8 +262,9 @@ impl StateMachine {
         ) {
             g.armed = false;
             g.session = None;
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err(RpcError::internal(format!(
                 "Cannot durably audit ARM extension; the daemon is fail-closed: {error}"
             )));
@@ -404,8 +420,9 @@ impl StateMachine {
         ) {
             g.armed = false;
             g.session = None;
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err(RpcError::internal(format!(
                 "Cannot durably audit ARM; the daemon is fail-closed: {error}"
             )));
@@ -415,8 +432,9 @@ impl StateMachine {
     pub fn disarm(&self, uid: u32) -> Result<Value, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.audit_failed {
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err("Audit logging previously failed; the daemon is fail-closed.".into());
         }
         let old = g.armed;
@@ -432,6 +450,7 @@ impl StateMachine {
         // Invalidate a final-quota command that may be admitted but not yet
         // spawned when an explicit manual disarm arrives.
         g.generation += 1;
+        let target = g.active_proc.clone();
         let audit = self.emit_locked(
             &mut g,
             "DISARM",
@@ -448,7 +467,7 @@ impl StateMachine {
             ]),
         );
         drop(g);
-        self.kill();
+        kill_target(target);
         audit?;
         Ok(
             json!({"state":"DISARMED","previous_state":prev,"session_id":sid,"reason":"MANUAL_DISARM","commands_executed":n,"active_duration_seconds":round2(elapsed),"already_disarmed":!old,"message":if old{"Service successfully disarmed."}else{"Service was already disarmed."}}),
@@ -457,8 +476,9 @@ impl StateMachine {
     pub fn shutdown(&self) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.audit_failed {
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err("Audit logging previously failed; the daemon is fail-closed.".into());
         }
         let sid = g.session.as_ref().map(|s| json!(s.id));
@@ -470,6 +490,7 @@ impl StateMachine {
         g.last = Some("SHUTDOWN".into());
         g.generation += 1;
         let commands = g.commands;
+        let target = g.active_proc.clone();
         let audit = self.emit_locked(
             &mut g,
             "DAEMON_STOP",
@@ -482,7 +503,7 @@ impl StateMachine {
             ]),
         );
         drop(g);
-        self.kill();
+        kill_target(target);
         audit
     }
     pub fn status(&self) -> Result<Value, String> {
@@ -553,8 +574,9 @@ impl StateMachine {
             data,
         );
         if let Err(error) = audit {
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err(format!("Cannot durably audit rejected execution: {error}"));
         }
         Ok(Some(msg))
@@ -622,15 +644,16 @@ impl StateMachine {
                 data,
             );
             if let Err(error) = audit {
+                let target = g.active_proc.clone();
                 drop(g);
-                self.kill();
+                kill_target(target);
                 return Err(format!("Cannot durably audit rejected execution: {error}"));
             }
             return Err(msg.into());
         }
-        let (remain, deadline) = {
+        let (remain, deadline, session_id) = {
             let session = g.session.as_ref().unwrap();
-            match session.duration {
+            let (remain, deadline) = match session.duration {
                 Some(d) => {
                     let deadline = session.mono + Duration::from_secs(d);
                     let remain = deadline
@@ -639,7 +662,8 @@ impl StateMachine {
                     (Some(remain), Some(deadline))
                 }
                 None => (None, None),
-            }
+            };
+            (remain, deadline, session.id.clone())
         };
         if deadline.is_some_and(|d| Instant::now() >= d) {
             self.transition(&mut g, "TIMEOUT_EXPIRED", "TIMEOUT_LOCK", None)?;
@@ -675,6 +699,7 @@ impl StateMachine {
             remaining_seconds: remain,
             policy: session_policy,
             deadline,
+            session_id,
             generation: g.generation,
             final_slot,
         };
@@ -726,6 +751,7 @@ impl StateMachine {
         // to the session that actually admitted the command.
         g.in_flight = false;
         g.last_admit = None;
+        g.active_proc = None;
         if expired(&g) && (g.armed || g.last.as_deref() == Some("QUOTA_EXHAUSTED")) {
             self.transition(&mut g, "TIMEOUT_EXPIRED", "TIMEOUT_LOCK", None)?;
         }
@@ -754,7 +780,7 @@ impl StateMachine {
             .unwrap_or_else(|| left.saturating_add(1));
         let rearm = quota_locked && !expired(&g);
         let event_type = if rearm { "ARM" } else { "QUOTA_REFUND" };
-        let data = object(&[
+        let mut data = object(&[
             ("session_id", json!(session_id)),
             ("forever", json!(forever)),
             ("reason", json!("QUOTA_REFUND")),
@@ -766,6 +792,11 @@ impl StateMachine {
                     .unwrap_or(Value::Null),
             ),
         ]);
+        if rearm {
+            // Re-arming after QUOTA_EXHAUSTED resets overrides to full protection.
+            data.insert("danger_mode".into(), json!(false));
+            data.insert("disabled_categories".into(), json!(Vec::<String>::new()));
+        }
         if let Err(error) = self.emit_locked(
             &mut g,
             event_type,
@@ -776,12 +807,16 @@ impl StateMachine {
             },
             data,
         ) {
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err(format!("Cannot durably audit quota refund: {error}"));
         }
         if let Some(session) = g.session.as_mut() {
             session.left = Some(new_left);
+            if rearm {
+                session.guardrails = GuardrailPolicy::default();
+            }
         }
         if rearm {
             g.armed = true;
@@ -790,6 +825,7 @@ impl StateMachine {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn audit_event(
         &self,
         event_type: &str,
@@ -797,48 +833,10 @@ impl StateMachine {
         peer_uid: Option<u32>,
         peer_gid: Option<u32>,
         peer_comm: Option<&str>,
-        mut data: serde_json::Map<String, Value>,
+        data: serde_json::Map<String, Value>,
     ) -> Result<(), String> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| "state mutex poisoned".to_string())?;
-        // F7: an admission invalidated before spawn (disarm, expiry,
-        // generation bump, or audit failure landing between admit and
-        // start) must not be durably recorded as ADMITTED — the command
-        // never ran. Record the abort instead, keeping the trail complete
-        // and truthful.
-        let mut event_type = event_type;
-        if event_type == "EXEC_START"
-            && g.last_admit
-                .as_ref()
-                .is_some_and(|a| !admission_still_valid(&g, a))
-        {
-            let command = data.get("command").cloned().unwrap_or(Value::Null);
-            event_type = "EXEC_ABORTED";
-            data = object(&[
-                ("command", command),
-                ("decision", json!("ABORTED")),
-                ("reason", json!("ADMISSION_INVALIDATED_BEFORE_SPAWN")),
-            ]);
-        }
-        tag_exec_record(&g, event_type, &mut data);
-        let result = self.emit_locked(
-            &mut g,
-            event_type,
-            AuditPeer {
-                pid: peer_pid,
-                uid: peer_uid,
-                gid: peer_gid,
-                comm: peer_comm,
-            },
-            data,
-        );
-        if result.is_err() {
-            drop(g);
-            self.kill();
-        }
-        result
+        self.audit_event_inner(event_type, peer_pid, peer_uid, peer_gid, peer_comm, data)
+            .map(|_| ())
     }
     pub fn record_execution(
         &self,
@@ -859,6 +857,7 @@ impl StateMachine {
         // the session that authorized it, and re-arm is possible again.
         g.in_flight = false;
         g.last_admit = None;
+        g.active_proc = None;
         if !g.armed
             && let Some(session) = g.session.as_mut()
         {
@@ -877,8 +876,9 @@ impl StateMachine {
             data,
         );
         if result.is_err() {
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
         }
         result
     }
@@ -928,7 +928,7 @@ impl StateMachine {
             ]),
         );
         if was || result.is_err() {
-            self.kill();
+            kill_target(g.active_proc.clone());
         }
         result
     }
@@ -954,12 +954,6 @@ impl StateMachine {
                 g.generation += 1;
                 Err(error)
             }
-        }
-    }
-    pub(super) fn kill(&self) {
-        let p = self.pgid.load(Ordering::SeqCst);
-        if p > 0 {
-            crate::executor::kill_process_tree(p);
         }
     }
 }

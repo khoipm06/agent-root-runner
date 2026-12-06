@@ -289,7 +289,7 @@ pub(super) fn link_destinations(args: &[String]) -> Vec<String> {
 }
 
 pub(super) fn root_mutation_paths_safe(command: &Cmd) -> bool {
-    root_mutation_paths_safe_for_uid(command, unsafe { libc::geteuid() })
+    root_mutation_paths_safe_for_uid(command, effective_execution_uid())
 }
 
 pub(super) fn root_mutation_paths_safe_for_uid(command: &Cmd, uid: u32) -> bool {
@@ -667,7 +667,7 @@ pub(super) fn next_workdir(
         arg.as_str().to_string()
     } else {
         std::env::var("HOME").unwrap_or_else(|_| {
-            if unsafe { libc::geteuid() } == 0 {
+            if effective_execution_uid() == 0 {
                 "/root".into()
             } else {
                 "/".into()

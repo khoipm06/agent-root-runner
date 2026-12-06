@@ -153,6 +153,7 @@ pub(super) fn guardrails_status_inner(g: &Inner) -> Value {
     json!({
         "is_armed": g.armed,
         "session_id": sid,
+        "generation": g.generation,
         "danger_mode": danger_mode,
         "partial_bypass": partial_bypass,
         "disabled_categories": disabled,
@@ -160,11 +161,77 @@ pub(super) fn guardrails_status_inner(g: &Inner) -> Value {
     })
 }
 
+pub struct ActiveProcess {
+    pgid: i32,
+    reaped: Mutex<bool>,
+}
+impl ActiveProcess {
+    pub fn new(pgid: i32) -> Self {
+        Self {
+            pgid,
+            reaped: Mutex::new(false),
+        }
+    }
+    pub fn try_wait(
+        &self,
+        child: &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        let status = child.try_wait()?;
+        if status.is_some() {
+            *reaped = true;
+        }
+        Ok(status)
+    }
+    pub fn wait(
+        &self,
+        child: &mut std::process::Child,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        let status = child.wait()?;
+        *reaped = true;
+        Ok(status)
+    }
+    pub fn kill_group(&self) {
+        let reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        if !*reaped && self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+    pub fn terminate(&self) {
+        let reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        if !*reaped && self.pgid > 0 {
+            crate::executor::kill_process_tree(self.pgid);
+        }
+    }
+}
+
+pub(super) fn kill_target(target: Option<Arc<ActiveProcess>>) {
+    if let Some(proc) = target {
+        proc.terminate();
+    }
+}
+
 impl StateMachine {
+    #[cfg(test)]
     pub fn set_guardrails(
         &self,
         policy: GuardrailPolicy,
         acknowledge_risk: bool,
+        uid: u32,
+        pid: i32,
+    ) -> Result<Value, RpcError> {
+        self.set_guardrails_checked(policy, acknowledge_risk, None, None, uid, pid)
+    }
+
+    pub fn set_guardrails_checked(
+        &self,
+        policy: GuardrailPolicy,
+        acknowledge_risk: bool,
+        expected_session_id: Option<&str>,
+        expected_generation: Option<u64>,
         uid: u32,
         pid: i32,
     ) -> Result<Value, RpcError> {
@@ -204,12 +271,38 @@ impl StateMachine {
             ));
         }
         let sid = {
-            let Some(session) = g.session.as_mut() else {
+            let Some(session) = g.session.as_ref() else {
                 return Err(RpcError::invalid("No active ARM session"));
             };
-            session.guardrails = policy.clone();
+            if let Some(expected_sid) = expected_session_id
+                && session.id != expected_sid
+            {
+                return Err(RpcError {
+                    code: -32001,
+                    message: format!(
+                        "Active ARM session changed (expected '{expected_sid}', active '{}'); refresh and confirm again.",
+                        session.id
+                    ),
+                    reason: Some("SESSION_MISMATCH".into()),
+                });
+            }
+            if let Some(expected_gen) = expected_generation
+                && g.generation != expected_gen
+            {
+                return Err(RpcError {
+                    code: -32001,
+                    message: format!(
+                        "Guardrail policy or session changed concurrently (expected revision {expected_gen}, active {}); refresh and confirm again.",
+                        g.generation
+                    ),
+                    reason: Some("CONCURRENT_POLICY_CHANGE".into()),
+                });
+            }
             session.id.clone()
         };
+        if let Some(session) = g.session.as_mut() {
+            session.guardrails = policy.clone();
+        }
         g.generation += 1;
         let disabled_vec: Vec<String> = policy.disabled_categories.iter().cloned().collect();
         let result = guardrails_status_inner(&g);
@@ -230,8 +323,9 @@ impl StateMachine {
         ) {
             g.armed = false;
             g.session = None;
+            let target = g.active_proc.clone();
             drop(g);
-            self.kill();
+            kill_target(target);
             return Err(RpcError::internal(format!(
                 "Cannot durably audit guardrail policy update; the daemon is fail-closed: {error}"
             )));
@@ -271,5 +365,149 @@ impl StateMachine {
             .map(|s| s.guardrails.clone())
             .unwrap_or_default();
         Ok((policy, generation))
+    }
+
+    pub fn admission_expired(&self, admission: &Admission) -> bool {
+        if admission
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return true;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.last.as_deref() == Some("TIMEOUT_EXPIRED")
+            && g.session
+                .as_ref()
+                .is_some_and(|s| s.id == admission.session_id)
+    }
+
+    pub fn audit_blocked_if_generation(
+        &self,
+        expected_generation: u64,
+        peer_pid: i32,
+        peer_uid: u32,
+        peer_gid: u32,
+        peer_comm: &str,
+        mut data: serde_json::Map<String, Value>,
+    ) -> Result<bool, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "state mutex poisoned".to_string())?;
+        if g.audit_failed {
+            return Err("Audit logging previously failed; the daemon is fail-closed.".into());
+        }
+        if g.generation != expected_generation {
+            return Ok(false);
+        }
+        tag_exec_record(&g, "EXEC_BLOCKED", &mut data);
+        let result = self.emit_locked(
+            &mut g,
+            "EXEC_BLOCKED",
+            AuditPeer {
+                pid: Some(peer_pid),
+                uid: Some(peer_uid),
+                gid: Some(peer_gid),
+                comm: Some(peer_comm),
+            },
+            data,
+        );
+        if result.is_err() {
+            let target = g.active_proc.clone();
+            drop(g);
+            kill_target(target);
+        }
+        result.map(|()| true)
+    }
+
+    pub fn audit_exec_start(
+        &self,
+        peer_pid: i32,
+        peer_uid: u32,
+        peer_gid: u32,
+        peer_comm: &str,
+        data: serde_json::Map<String, Value>,
+    ) -> Result<bool, String> {
+        self.audit_event_inner(
+            "EXEC_START",
+            Some(peer_pid),
+            Some(peer_uid),
+            Some(peer_gid),
+            Some(peer_comm),
+            data,
+        )
+    }
+
+    pub fn audit_exec_aborted(
+        &self,
+        peer_pid: i32,
+        peer_uid: u32,
+        peer_gid: u32,
+        peer_comm: &str,
+        command: &str,
+    ) -> Result<(), String> {
+        let data = object(&[
+            ("command", json!(command)),
+            ("decision", json!("ABORTED")),
+            ("reason", json!("ADMISSION_INVALIDATED_BEFORE_SPAWN")),
+        ]);
+        self.audit_event_inner(
+            "EXEC_ABORTED",
+            Some(peer_pid),
+            Some(peer_uid),
+            Some(peer_gid),
+            Some(peer_comm),
+            data,
+        )
+        .map(|_| ())
+    }
+
+    pub(super) fn audit_event_inner(
+        &self,
+        event_type: &str,
+        peer_pid: Option<i32>,
+        peer_uid: Option<u32>,
+        peer_gid: Option<u32>,
+        peer_comm: Option<&str>,
+        mut data: serde_json::Map<String, Value>,
+    ) -> Result<bool, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "state mutex poisoned".to_string())?;
+        let mut effective_event = event_type;
+        let mut emitted_start = event_type == "EXEC_START";
+        if event_type == "EXEC_START"
+            && g.last_admit
+                .as_ref()
+                .is_some_and(|a| !admission_still_valid(&g, a))
+        {
+            let command = data.get("command").cloned().unwrap_or(Value::Null);
+            effective_event = "EXEC_ABORTED";
+            emitted_start = false;
+            data = object(&[
+                ("command", command),
+                ("decision", json!("ABORTED")),
+                ("reason", json!("ADMISSION_INVALIDATED_BEFORE_SPAWN")),
+            ]);
+        }
+        tag_exec_record(&g, effective_event, &mut data);
+        let result = self.emit_locked(
+            &mut g,
+            effective_event,
+            AuditPeer {
+                pid: peer_pid,
+                uid: peer_uid,
+                gid: peer_gid,
+                comm: peer_comm,
+            },
+            data,
+        );
+        if result.is_err() {
+            let target = g.active_proc.clone();
+            drop(g);
+            kill_target(target);
+        }
+        result.map(|()| emitted_start)
     }
 }
