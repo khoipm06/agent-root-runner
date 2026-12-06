@@ -20,6 +20,7 @@ pub const INK_PRIMARY: Color32 = Color32::from_rgb(232, 235, 241);
 pub const INK_SECONDARY: Color32 = Color32::from_rgb(176, 184, 198);
 pub const INK_MUTED: Color32 = Color32::from_rgb(140, 149, 165);
 pub const INK_ON_ACCENT: Color32 = Color32::from_rgb(246, 248, 252);
+pub const INK_ON_SELECTION: Color32 = Color32::from_rgb(206, 220, 245);
 
 // Single restrained primary accent (separate text/indicator vs button fill for >= 4.5:1 contrast)
 pub const ACCENT: Color32 = Color32::from_rgb(106, 152, 238);

@@ -1,0 +1,460 @@
+use eframe::egui::{self, Align, Layout, RichText};
+use serde_json::Value;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use super::theme::{
+    INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK, TYPE_META, primary_button,
+    secondary_button, section_frame, section_heading, status_dot_label,
+};
+use crate::installer::{BIN_PATH, resolve_executable_path};
+
+#[derive(Clone, Copy, Debug)]
+pub struct AgentSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub scope_flags: &'static [&'static str],
+    pub uses_double_dash: bool,
+}
+
+pub const KNOWN_AGENTS: &[AgentSpec] = &[
+    AgentSpec {
+        id: "agy",
+        display_name: "Antigravity CLI",
+        scope_flags: &[],
+        uses_double_dash: false,
+    },
+    AgentSpec {
+        id: "claude",
+        display_name: "Claude Code CLI",
+        scope_flags: &["--scope", "user"],
+        uses_double_dash: true,
+    },
+    AgentSpec {
+        id: "codex",
+        display_name: "Codex CLI",
+        scope_flags: &[],
+        uses_double_dash: true,
+    },
+    AgentSpec {
+        id: "opencode",
+        display_name: "OpenCode CLI",
+        scope_flags: &["--global"],
+        uses_double_dash: true,
+    },
+    AgentSpec {
+        id: "pi",
+        display_name: "Pi CLI",
+        scope_flags: &[],
+        uses_double_dash: true,
+    },
+];
+
+#[derive(Clone, Debug)]
+pub struct DetectedAgent {
+    pub spec: AgentSpec,
+    pub binary_path: Option<PathBuf>,
+    pub cli_command: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct AgentsHubState {
+    pub detected: Vec<DetectedAgent>,
+    pub initialized: bool,
+    pub feedback: Arc<Mutex<Option<(String, bool)>>>,
+    pub busy: Arc<Mutex<bool>>,
+}
+
+pub fn candidate_search_dirs(home: Option<&Path>, path_env: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw_path) = path_env {
+        for entry in std::env::split_paths(raw_path) {
+            if !entry.as_os_str().is_empty() && !dirs.contains(&entry) {
+                dirs.push(entry);
+            }
+        }
+    }
+    if let Some(h) = home {
+        for rel in [".local/bin", ".opencode/bin", ".bun/bin", ".cargo/bin"] {
+            let p = h.join(rel);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+pub fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn agent_registration_args(spec: AgentSpec) -> Vec<String> {
+    let mut args = vec!["mcp".into(), "add".into()];
+    for flag in spec.scope_flags {
+        args.push((*flag).into());
+    }
+    args.push("agent-root-runner".into());
+    if spec.uses_double_dash {
+        args.push("--".into());
+    }
+    args.push(BIN_PATH.into());
+    args.push("mcp".into());
+    args
+}
+
+pub fn mcp_json_config_snippet() -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "agent-root-runner": {
+                "command": BIN_PATH,
+                "args": ["mcp"]
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+pub fn scan_installed_agents() -> Vec<DetectedAgent> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_env = std::env::var("PATH").ok();
+    let dirs = candidate_search_dirs(home.as_deref(), path_env.as_deref());
+
+    KNOWN_AGENTS
+        .iter()
+        .map(|&spec| {
+            let binary_path = find_executable_in_dirs(spec.id, &dirs);
+            let args = agent_registration_args(spec);
+            let cli_command = format!("{} {}", spec.id, args.join(" "));
+            DetectedAgent {
+                spec,
+                binary_path,
+                cli_command,
+                args,
+            }
+        })
+        .collect()
+}
+
+pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(exe);
+    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
+        cmd.arg("--socket").arg(socket);
+    }
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn '{}' mcp: {e}", exe.display()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arr-gui-probe","version":"1.0"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            "\n"
+        );
+        stdin
+            .write_all(requests.as_bytes())
+            .map_err(|e| format!("Failed writing MCP request stream: {e}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed reading MCP stdio output: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("MCP server exited non-zero: {stderr}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut server_ver = None;
+    let mut found_tool = false;
+
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("Invalid JSON on MCP stdout: {e}"))?;
+        if v["id"].as_i64() == Some(1)
+            && v["result"]["serverInfo"]["name"].as_str() == Some("agent-root-runner")
+        {
+            server_ver = v["result"]["serverInfo"]["version"]
+                .as_str()
+                .map(str::to_string);
+        }
+        if v["id"].as_i64() == Some(2)
+            && let Some(tools) = v["result"]["tools"].as_array()
+        {
+            found_tool = tools
+                .iter()
+                .any(|t| t["name"].as_str() == Some("run_privileged_command"));
+        }
+    }
+
+    match (server_ver, found_tool) {
+        (Some(ver), true) => Ok(format!(
+            "MCP handshake verified: agent-root-runner v{ver}, tool 'run_privileged_command' ready."
+        )),
+        _ => Err(
+            "MCP stdio responses did not include expected initialize or tools/list payload.".into(),
+        ),
+    }
+}
+
+pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, socket: &Path) {
+    if !state.initialized {
+        state.initialized = true;
+        state.detected = scan_installed_agents();
+    }
+
+    let is_busy = state.busy.lock().map(|b| *b).unwrap_or(false);
+    let fb_msg = state.feedback.lock().ok().and_then(|g| g.clone());
+
+    section_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            section_heading(ui, "AI Agent & MCP Hub", None);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if secondary_button(ui, "Copy mcpServers JSON", true) {
+                    ui.ctx().copy_text(mcp_json_config_snippet());
+                    if let Ok(mut f) = state.feedback.lock() {
+                        *f = Some(("Copied mcpServers JSON snippet to clipboard.".into(), false));
+                    }
+                }
+                if secondary_button(ui, "Verify MCP Handshake", !is_busy) {
+                    let busy = Arc::clone(&state.busy);
+                    let fb = Arc::clone(&state.feedback);
+                    let sock = socket.to_path_buf();
+                    let ctx = ui.ctx().clone();
+                    if let Ok(mut b) = busy.lock() {
+                        *b = true;
+                    }
+                    std::thread::spawn(move || {
+                        let exe = if Path::new(BIN_PATH).is_file() {
+                            PathBuf::from(BIN_PATH)
+                        } else {
+                            resolve_executable_path()
+                        };
+                        let res = verify_mcp_handshake_with_exe(&exe, &sock);
+                        if let Ok(mut b) = busy.lock() {
+                            *b = false;
+                        }
+                        if let Ok(mut f) = fb.lock() {
+                            *f = Some(match res {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            });
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+                if secondary_button(ui, "Rescan", !is_busy) {
+                    state.detected = scan_installed_agents();
+                }
+            });
+        });
+
+        ui.label(
+            RichText::new(format!(
+                "Scans PATH and ~/.local/bin, ~/.opencode/bin, ~/.bun/bin, ~/.cargo/bin for installed CLIs and registers '{BIN_PATH} mcp'."
+            ))
+            .size(TYPE_META)
+            .color(INK_SECONDARY),
+        );
+
+        if let Some((msg, is_err)) = fb_msg {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(TYPE_META)
+                    .color(if is_err { STATUS_DANGER } else { INK_PRIMARY }),
+            );
+        }
+
+        ui.add_space(10.0);
+        for (idx, agent) in state.detected.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(path) = &agent.binary_path {
+                    status_dot_label(ui, STATUS_OK, agent.spec.display_name, INK_PRIMARY);
+                    ui.label(
+                        RichText::new(path.display().to_string())
+                            .monospace()
+                            .size(TYPE_META)
+                            .color(INK_MUTED),
+                    );
+                } else {
+                    status_dot_label(ui, INK_MUTED, agent.spec.display_name, INK_SECONDARY);
+                    ui.label(RichText::new("not installed").size(TYPE_META).color(INK_MUTED));
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Copy CLI").clicked() {
+                        ui.ctx().copy_text(agent.cli_command.clone());
+                    }
+                    if let Some(bin) = &agent.binary_path
+                        && ui
+                            .add_enabled(!is_busy, primary_button("Register MCP"))
+                            .clicked()
+                    {
+                        spawn_agent_register(
+                            bin.clone(),
+                            agent.spec.display_name,
+                            agent.args.clone(),
+                            Arc::clone(&state.busy),
+                            Arc::clone(&state.feedback),
+                            ui.ctx().clone(),
+                        );
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(&agent.cli_command)
+                    .monospace()
+                    .size(TYPE_META)
+                    .color(INK_MUTED),
+            );
+        }
+    });
+}
+
+fn spawn_agent_register(
+    bin: PathBuf,
+    display_name: &'static str,
+    args: Vec<String>,
+    busy: Arc<Mutex<bool>>,
+    feedback: Arc<Mutex<Option<(String, bool)>>>,
+    ctx: egui::Context,
+) {
+    if let Ok(mut b) = busy.lock() {
+        *b = true;
+    }
+    std::thread::spawn(move || {
+        let res = Command::new(&bin).args(&args).output();
+        if let Ok(mut b) = busy.lock() {
+            *b = false;
+        }
+        if let Ok(mut fb) = feedback.lock() {
+            match res {
+                Ok(out) if out.status.success() => {
+                    *fb = Some((
+                        format!("Registered agent-root-runner MCP with {display_name}."),
+                        false,
+                    ));
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let detail = if !stderr.is_empty() { stderr } else { stdout };
+                    *fb = Some((
+                        format!("{display_name} registration returned non-zero: {detail}"),
+                        true,
+                    ));
+                }
+                Err(e) => {
+                    *fb = Some((format!("Failed to run {}: {e}", bin.display()), true));
+                }
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_scanner_checks_path_and_user_tool_directories() {
+        let dir = std::env::temp_dir().join(format!("arr-agent-scan-{}", uuid::Uuid::new_v4()));
+        let opencode_dir = dir.join(".opencode/bin");
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+        let fake_bin = opencode_dir.join("opencode");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let search = candidate_search_dirs(Some(&dir), Some("/nonexistent/bin"));
+        assert_eq!(find_executable_in_dirs("opencode", &search), Some(fake_bin));
+        assert_eq!(find_executable_in_dirs("missing-cli", &search), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_handshake_verifier_validates_initialize_and_tools_list_stdio_stream() {
+        let dir = std::env::temp_dir().join(format!("arr-mcp-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-arr-mcp.sh");
+        std::fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "cat >/dev/null\n",
+                r#"echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
+                "\n",
+                r#"echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let msg = verify_mcp_handshake_with_exe(&script, Path::new("/tmp/unused.sock")).unwrap();
+        assert!(msg.contains("v1.2.1"));
+        assert!(msg.contains("run_privileged_command"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registration_args_target_user_global_configs_independent_of_cwd() {
+        let opencode = KNOWN_AGENTS.iter().find(|a| a.id == "opencode").unwrap();
+        assert_eq!(
+            agent_registration_args(*opencode),
+            vec![
+                "mcp",
+                "add",
+                "--global",
+                "agent-root-runner",
+                "--",
+                BIN_PATH,
+                "mcp"
+            ]
+        );
+        let claude = KNOWN_AGENTS.iter().find(|a| a.id == "claude").unwrap();
+        assert_eq!(
+            agent_registration_args(*claude),
+            vec![
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "agent-root-runner",
+                "--",
+                BIN_PATH,
+                "mcp"
+            ]
+        );
+    }
+}

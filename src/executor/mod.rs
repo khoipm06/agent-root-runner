@@ -175,35 +175,41 @@ impl Executor {
                 "Invalid params: 'env' must be an object of strings".into(),
             ));
         };
+        Self::validate_env_entries(map, policy).map_err(ExecError::InvalidEnv)?;
+        for (k, v) in map {
+            if let Some(value) = v.as_str() {
+                e.insert(k.clone(), value.into());
+            }
+        }
+        Ok(e)
+    }
+
+    pub fn validate_env_entries(
+        map: &serde_json::Map<String, Value>,
+        policy: &GuardrailPolicy,
+    ) -> Result<(), String> {
         let bypass_blacklist = policy.bypasses_env_blacklist();
         for (k, v) in map {
             let Some(value) = v.as_str() else {
-                return Err(ExecError::InvalidEnv(format!(
-                    "Environment key and value must be strings: {k:?}"
-                )));
+                return Err(format!("Environment key and value must be strings: {k:?}"));
             };
             let b = k.as_bytes();
             if b.is_empty()
                 || !(b[0].is_ascii_alphabetic() || b[0] == b'_')
                 || !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
             {
-                return Err(ExecError::InvalidEnv(format!(
-                    "Malformed environment variable name: {k:?}"
-                )));
+                return Err(format!("Malformed environment variable name: {k:?}"));
             }
             if k.contains('\0') || value.contains('\0') {
-                return Err(ExecError::InvalidEnv(format!(
-                    "Null bytes forbidden in environment: {k:?}"
-                )));
+                return Err(format!("Null bytes forbidden in environment: {k:?}"));
             }
             if !bypass_blacklist && prohibited_env_name(k) {
-                return Err(ExecError::InvalidEnv(format!(
+                return Err(format!(
                     "Prohibited environment variable injection detected: {k}"
-                )));
+                ));
             }
-            e.insert(k.clone(), value.into());
         }
-        Ok(e)
+        Ok(())
     }
     pub fn resolve_workdir(&self, path: Option<&str>) -> Result<ResolvedWorkdir, ExecError> {
         let raw = path.filter(|s| !s.is_empty()).unwrap_or(

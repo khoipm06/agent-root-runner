@@ -54,6 +54,8 @@ jobs:
           target/release/agent-root-runner --help
           target/release/agent-root-runner daemon --help
           target/release/agent-root-runner exec --help
+          target/release/agent-root-runner guardrails --help
+          target/release/agent-root-runner gui --help
           target/release/agent-root-runner mcp --help
           ! ldd target/release/agent-root-runner | grep -i python
       - name: Smoke-test release executable

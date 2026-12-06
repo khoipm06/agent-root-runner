@@ -1,6 +1,10 @@
+pub mod agents;
+pub mod console;
 mod guardrails;
+pub mod logs;
 pub(crate) mod runtime;
 mod session;
+pub mod system;
 pub mod theme;
 
 use clap::ValueEnum;
@@ -14,10 +18,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use console::ConsoleTabState;
+use logs::LogsTabState;
 use runtime::{
     GuiInstanceLock, build_rpc_arm_params, gui_lock_and_focus_paths, poll_daemon_loop,
     run_root_cli, try_acquire_gui_lock_at,
 };
+use system::SystemTabState;
 use theme::{
     ACCENT, BORDER_HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK,
     STATUS_WARN, SURFACE_BG, SURFACE_HOVER, SURFACE_PANEL, TYPE_BODY, TYPE_META, TYPE_TITLE,
@@ -29,12 +36,18 @@ use theme::{
 pub enum GuiTabArg {
     Session,
     Guardrails,
+    Console,
+    Logs,
+    System,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActiveTab {
     Session,
     Guardrails,
+    Console,
+    Logs,
+    System,
 }
 
 impl ActiveTab {
@@ -42,6 +55,9 @@ impl ActiveTab {
         match arg {
             GuiTabArg::Session => Self::Session,
             GuiTabArg::Guardrails => Self::Guardrails,
+            GuiTabArg::Console => Self::Console,
+            GuiTabArg::Logs => Self::Logs,
+            GuiTabArg::System => Self::System,
         }
     }
 
@@ -49,6 +65,9 @@ impl ActiveTab {
         match self {
             Self::Session => "session",
             Self::Guardrails => "guardrails",
+            Self::Console => "console",
+            Self::Logs => "logs",
+            Self::System => "system",
         }
     }
 
@@ -56,6 +75,9 @@ impl ActiveTab {
         match token.trim() {
             "session" => Some(Self::Session),
             "guardrails" => Some(Self::Guardrails),
+            "console" => Some(Self::Console),
+            "logs" => Some(Self::Logs),
+            "system" => Some(Self::System),
             _ => None,
         }
     }
@@ -144,6 +166,10 @@ pub(crate) struct ControlCenterApp {
 
     pub(crate) pending_risky: Option<PendingRiskyAction>,
     pub(crate) risk_acknowledged_checkbox: bool,
+
+    pub(crate) console: ConsoleTabState,
+    pub(crate) logs: LogsTabState,
+    pub(crate) system: SystemTabState,
 }
 
 impl Drop for ControlCenterApp {
@@ -229,6 +255,9 @@ pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, Str
                 guardrail_bypassed_only: false,
                 pending_risky: None,
                 risk_acknowledged_checkbox: false,
+                console: ConsoleTabState::default(),
+                logs: LogsTabState::default(),
+                system: SystemTabState::default(),
             }))
         }),
     )
@@ -309,6 +338,9 @@ impl eframe::App for ControlCenterApp {
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Session => self.render_session_tab(ui, &snap),
                 ActiveTab::Guardrails => self.render_guardrails_tab(ui, &snap),
+                ActiveTab::Console => self.render_console_tab(ui, &snap),
+                ActiveTab::Logs => self.render_logs_tab(ui, &snap),
+                ActiveTab::System => self.render_system_tab(ui, &snap),
             });
 
         self.render_risk_warning_modal(ctx);
@@ -443,6 +475,9 @@ impl ControlCenterApp {
 
             self.tab_item(ui, ActiveTab::Session, "Session");
             self.tab_item(ui, ActiveTab::Guardrails, &guardrails_label);
+            self.tab_item(ui, ActiveTab::Console, "Simulator & Console");
+            self.tab_item(ui, ActiveTab::Logs, "Audit Logs");
+            self.tab_item(ui, ActiveTab::System, "System & Agents");
         });
     }
 

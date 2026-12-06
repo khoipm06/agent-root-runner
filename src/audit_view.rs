@@ -2,6 +2,7 @@ use serde_json::Value;
 
 #[derive(Clone, Debug)]
 pub struct AuditEntry {
+    pub seq: usize,
     pub raw: String,
     pub parsed: Option<Value>,
     pub time_short: String,
@@ -22,7 +23,16 @@ pub enum Severity {
 }
 
 pub fn parse_entries(lines: Vec<String>) -> Vec<AuditEntry> {
-    lines.into_iter().rev().map(parse_single_entry).collect()
+    lines
+        .into_iter()
+        .rev()
+        .enumerate()
+        .map(|(seq, raw)| {
+            let mut entry = parse_single_entry(raw);
+            entry.seq = seq;
+            entry
+        })
+        .collect()
 }
 
 pub fn parse_single_entry(raw: String) -> AuditEntry {
@@ -125,6 +135,7 @@ pub fn parse_single_entry(raw: String) -> AuditEntry {
         };
 
         AuditEntry {
+            seq: 0,
             raw,
             parsed: Some(val),
             time_short,
@@ -136,6 +147,7 @@ pub fn parse_single_entry(raw: String) -> AuditEntry {
         }
     } else {
         AuditEntry {
+            seq: 0,
             raw: raw.clone(),
             parsed: None,
             time_short: "-".into(),
