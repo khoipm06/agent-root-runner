@@ -15,7 +15,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use logs::LogsTabState;
 use runtime::{
@@ -117,16 +117,61 @@ pub(crate) enum PendingRiskyAction {
     },
 }
 
+pub(crate) const NOTICE_INFO_TTL: Duration = Duration::from_secs(4);
+pub(crate) const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
+
+#[derive(Clone, Debug)]
+pub(crate) struct StatusNotice {
+    pub(crate) text: String,
+    pub(crate) is_err: bool,
+    pub(crate) expires_at: Instant,
+}
+
+impl StatusNotice {
+    pub(crate) fn new(text: impl Into<String>, is_err: bool) -> Self {
+        let ttl = if is_err {
+            NOTICE_ERROR_TTL
+        } else {
+            NOTICE_INFO_TTL
+        };
+        Self::with_ttl(text, is_err, Instant::now(), ttl)
+    }
+
+    pub(crate) fn with_ttl(
+        text: impl Into<String>,
+        is_err: bool,
+        now: Instant,
+        ttl: Duration,
+    ) -> Self {
+        let cleaned = runtime::collapse_whitespace_single_line(&text.into());
+        Self {
+            text: cleaned,
+            is_err,
+            expires_at: now + ttl,
+        }
+    }
+
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.expires_at
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WorkerFeedback {
     pub(crate) busy: bool,
     pub(crate) busy_label: Option<String>,
-    pub(crate) status_msg: Option<(String, bool)>,
+    pub(crate) status_msg: Option<StatusNotice>,
     pub(crate) focus_requested: Option<Option<ActiveTab>>,
     pub(crate) clear_guardrail_dirty: bool,
 }
 
 impl WorkerFeedback {
+    pub(crate) fn set_notice(&mut self, text: impl Into<String>, is_err: bool) {
+        self.status_msg = Some(StatusNotice::new(text, is_err));
+    }
+
     pub(crate) fn try_begin_privileged(&mut self, label: impl Into<String>) -> bool {
         if self.busy {
             return false;
@@ -140,8 +185,8 @@ impl WorkerFeedback {
     pub(crate) fn finish_privileged(&mut self, msg: Option<(String, bool)>) {
         self.busy = false;
         self.busy_label = None;
-        if let Some(m) = msg {
-            self.status_msg = Some(m);
+        if let Some((text, is_err)) = msg {
+            self.set_notice(text, is_err);
         }
     }
 }
@@ -535,10 +580,23 @@ impl ControlCenterApp {
 
     fn render_footer(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
         ui.horizontal(|ui| {
-            let (busy, busy_label, msg) = self
+            let now = Instant::now();
+            let (busy, busy_label, active_notice) = self
                 .feedback
                 .lock()
-                .map(|fb| (fb.busy, fb.busy_label.clone(), fb.status_msg.clone()))
+                .map(|mut fb| {
+                    let active = match fb.status_msg.as_ref() {
+                        Some(notice) => match notice.remaining(now) {
+                            Some(rem) => Some((notice.text.clone(), notice.is_err, rem)),
+                            None => {
+                                fb.status_msg = None;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    (fb.busy, fb.busy_label.clone(), active)
+                })
                 .unwrap_or((false, None, None));
 
             if busy {
@@ -555,14 +613,11 @@ impl ControlCenterApp {
                 if secondary_button(ui, "Cancel", true) {
                     self.auth.cancel();
                 }
-            } else if let Some((text, is_err)) = msg {
+            } else if let Some((text, is_err, remaining)) = active_notice {
+                ui.ctx().request_repaint_after(remaining);
                 let col = if is_err { STATUS_DANGER } else { INK_PRIMARY };
-                ui.label(RichText::new(text).size(TYPE_META).color(col));
-                if ui.small_button("Dismiss").clicked()
-                    && let Ok(mut fb) = self.feedback.lock()
-                {
-                    fb.status_msg = None;
-                }
+                let dot = if is_err { STATUS_DANGER } else { STATUS_OK };
+                status_dot_label(ui, dot, &text, col);
             } else {
                 let exe_display = crate::installer::resolve_executable_path();
                 ui.label(
@@ -715,7 +770,7 @@ impl ControlCenterApp {
             if let Ok(mut guard) = fb.lock() {
                 match res {
                     Ok(resp) if resp.get("error").is_none() => {
-                        guard.status_msg = Some(("Session disarmed.".into(), false));
+                        guard.set_notice("Session disarmed.", false);
                         if let Ok(mut s) = ctx_snap.lock() {
                             s.armed = false;
                             s.forever = false;
@@ -733,10 +788,10 @@ impl ControlCenterApp {
                         let msg = resp["error"]["message"]
                             .as_str()
                             .unwrap_or("Daemon disarm error");
-                        guard.status_msg = Some((format!("Disarm error: {msg}"), true));
+                        guard.set_notice(format!("Disarm error: {msg}"), true);
                     }
                     Err(e) => {
-                        guard.status_msg = Some((format!("Disarm failed: {e}"), true));
+                        guard.set_notice(format!("Disarm failed: {e}"), true);
                     }
                 }
             }
@@ -825,135 +880,4 @@ fn compact_path_display(path: &Path, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::guardrails::GUARDRAIL_CATEGORIES;
-
-    #[test]
-    fn single_instance_lock_writes_focus_signal_on_duplicate_launch() {
-        let dir = std::env::temp_dir().join(format!(
-            "arr-gui-lock-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let lock_path = dir.join("gui.lock");
-        let focus_path = dir.join("gui.focus");
-
-        let first = try_acquire_gui_lock_at(&lock_path, &focus_path, None)
-            .unwrap()
-            .expect("first GUI instance acquires lock");
-        assert!(!focus_path.exists());
-
-        let second =
-            try_acquire_gui_lock_at(&lock_path, &focus_path, Some(ActiveTab::Guardrails)).unwrap();
-        assert!(second.is_none(), "second GUI instance must yield to first");
-        assert_eq!(std::fs::read_to_string(&focus_path).unwrap(), "guardrails");
-
-        drop(first);
-        let third = try_acquire_gui_lock_at(&lock_path, &focus_path, None).unwrap();
-        assert!(
-            third.is_some(),
-            "lock is released when first instance drops"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn guardrail_category_filter_matches_id_title_and_bypassed_state() {
-        let auth = GUARDRAIL_CATEGORIES
-            .iter()
-            .find(|c| c.id == "auth")
-            .unwrap();
-        assert!(guardrails::category_matches_filter(
-            auth, "shadow", false, false
-        ));
-        assert!(!guardrails::category_matches_filter(
-            auth, "shadow", true, false
-        ));
-        assert!(guardrails::category_matches_filter(
-            auth, "shadow", true, true
-        ));
-        assert!(!guardrails::category_matches_filter(
-            auth, "grub", false, true
-        ));
-    }
-
-    #[test]
-    fn rpc_arm_params_builder_encodes_exclusive_limits_and_danger_mode() {
-        let mut disabled = BTreeSet::new();
-        disabled.insert("evasion".to_string());
-        let p_dur =
-            build_rpc_arm_params(&["--duration".into(), "600".into()], false, &disabled, true);
-        assert_eq!(p_dur["duration_seconds"], 600);
-        assert!(p_dur.get("quota").is_none());
-        assert_eq!(p_dur["forever"], false);
-        assert_eq!(p_dur["danger_mode"], false);
-        assert_eq!(p_dur["disabled_categories"], json!(["evasion"]));
-        assert_eq!(p_dur["acknowledge_risk"], true);
-
-        let p_quota = build_rpc_arm_params(
-            &["--quota".into(), "15".into()],
-            false,
-            &BTreeSet::new(),
-            false,
-        );
-        assert_eq!(p_quota["quota"], 15);
-        assert!(p_quota.get("duration_seconds").is_none());
-        assert_eq!(p_quota["forever"], false);
-
-        let p_forever = build_rpc_arm_params(&["--forever".into()], true, &BTreeSet::new(), true);
-        assert_eq!(p_forever["forever"], true);
-        assert!(p_forever.get("duration_seconds").is_none());
-        assert!(p_forever.get("quota").is_none());
-        assert_eq!(p_forever["danger_mode"], true);
-    }
-
-    #[test]
-    fn pkexec_command_disables_internal_textual_agent() {
-        let cmd =
-            runtime::build_pkexec_command(std::ffi::OsStr::new("/usr/local/bin/agent-root-runner"));
-        assert_eq!(cmd.get_program(), "pkexec");
-        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
-        assert_eq!(
-            args,
-            vec![
-                std::ffi::OsStr::new("--disable-internal-agent"),
-                std::ffi::OsStr::new("/usr/local/bin/agent-root-runner"),
-            ]
-        );
-        assert_eq!(
-            runtime::format_privileged_cmd_error(
-                Some(127),
-                "Error executing command as another user: No authentication agent found.\n",
-                "",
-                "fallback",
-            ),
-            "No Polkit authentication agent is active in this desktop session."
-        );
-        assert!(
-            runtime::format_privileged_cmd_error(
-                Some(127),
-                "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n",
-                "",
-                "fallback",
-            )
-            .contains("Authorization rejected by Polkit")
-        );
-    }
-
-    #[test]
-    fn privileged_auth_handle_cancels_running_child_promptly() {
-        let auth = PrivilegedAuthHandle::default();
-        let canceller = auth.clone();
-        let worker = std::thread::spawn(move || {
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.args(["-c", "sleep 30"]);
-            auth.run_command(cmd, Duration::from_secs(10), "sleep failed")
-        });
-        std::thread::sleep(Duration::from_millis(80));
-        canceller.cancel();
-        let err = worker.join().unwrap().unwrap_err();
-        assert_eq!(err, "Authorization cancelled.");
-    }
-}
+mod tests;

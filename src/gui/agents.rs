@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::StatusNotice;
 use super::theme::{
     INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK, TYPE_META, primary_button,
     secondary_button, section_frame, section_heading, status_dot_label,
@@ -61,7 +62,7 @@ pub struct DetectedAgent {
 pub struct AgentsHubState {
     pub detected: Vec<DetectedAgent>,
     pub initialized: bool,
-    pub feedback: Arc<Mutex<Option<(String, bool)>>>,
+    pub feedback: Arc<Mutex<Option<StatusNotice>>>,
     pub busy: Arc<Mutex<bool>>,
 }
 
@@ -268,7 +269,21 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
     }
 
     let is_busy = state.busy.lock().map(|b| *b).unwrap_or(false);
-    let fb_msg = state.feedback.lock().ok().and_then(|g| g.clone());
+    let now = Instant::now();
+    let fb_msg = state
+        .feedback
+        .lock()
+        .ok()
+        .and_then(|mut g| match g.as_ref() {
+            Some(notice) => match notice.remaining(now) {
+                Some(rem) => Some((notice.text.clone(), notice.is_err, rem)),
+                None => {
+                    *g = None;
+                    None
+                }
+            },
+            None => None,
+        });
 
     section_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -278,7 +293,10 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                 if secondary_button(ui, "Copy mcpServers JSON", true) {
                     ui.ctx().copy_text(mcp_json_config_snippet());
                     if let Ok(mut f) = state.feedback.lock() {
-                        *f = Some(("Copied mcpServers JSON snippet to clipboard.".into(), false));
+                        *f = Some(StatusNotice::new(
+                            "Copied mcpServers JSON snippet to clipboard.",
+                            false,
+                        ));
                     }
                 }
                 if secondary_button(ui, "Verify MCP Handshake", !is_busy) {
@@ -301,8 +319,8 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                         }
                         if let Ok(mut f) = fb.lock() {
                             *f = Some(match res {
-                                Ok(m) => (m, false),
-                                Err(e) => (e, true),
+                                Ok(m) => StatusNotice::new(m, false),
+                                Err(e) => StatusNotice::new(e, true),
                             });
                         }
                         ctx.request_repaint();
@@ -322,7 +340,8 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
             .color(INK_SECONDARY),
         );
 
-        if let Some((msg, is_err)) = fb_msg {
+        if let Some((msg, is_err, rem)) = fb_msg {
+            ui.ctx().request_repaint_after(rem);
             ui.add_space(6.0);
             ui.label(
                 RichText::new(msg)
@@ -355,6 +374,12 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Copy CLI").clicked() {
                         ui.ctx().copy_text(agent.cli_command.clone());
+                        if let Ok(mut f) = state.feedback.lock() {
+                            *f = Some(StatusNotice::new(
+                                format!("Copied {} registration command.", agent.spec.display_name),
+                                false,
+                            ));
+                        }
                     }
                     if let Some(bin) = &agent.binary_path
                         && ui
@@ -387,7 +412,7 @@ fn spawn_agent_register(
     display_name: &'static str,
     args: Vec<String>,
     busy: Arc<Mutex<bool>>,
-    feedback: Arc<Mutex<Option<(String, bool)>>>,
+    feedback: Arc<Mutex<Option<StatusNotice>>>,
     ctx: egui::Context,
 ) {
     if let Ok(mut b) = busy.lock() {
@@ -473,8 +498,8 @@ fn spawn_agent_register(
         }
         if let Ok(mut fb) = feedback.lock() {
             *fb = Some(match outcome {
-                Ok(msg) => (msg, false),
-                Err(err) => (err, true),
+                Ok(msg) => StatusNotice::new(msg, false),
+                Err(err) => StatusNotice::new(err, true),
             });
         }
         ctx.request_repaint();

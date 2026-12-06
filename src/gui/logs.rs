@@ -3,14 +3,14 @@ use serde_json::{Map, json};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::runtime::run_root_cli;
 use super::theme::{
     ACCENT_SELECTION_BG, INK_MUTED, INK_ON_SELECTION, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER,
     STATUS_WARN, SURFACE_HOVER, TYPE_META, secondary_button, section_frame, section_heading,
 };
-use super::{ControlCenterApp, DaemonSnapshot};
+use super::{ControlCenterApp, DaemonSnapshot, StatusNotice};
 use crate::audit_view::{AuditEntry, Severity, parse_entries};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub struct LogsTabState {
     pub search_query: String,
     pub selected_seq: Option<usize>,
     pub export_path: String,
-    pub export_feedback: Option<(String, bool)>,
+    pub export_feedback: Option<StatusNotice>,
 }
 
 impl Default for LogsTabState {
@@ -301,20 +301,32 @@ impl ControlCenterApp {
                 let dest = Path::new(self.logs.export_path.trim());
                 match export_filtered_jsonl(&filtered, dest) {
                     Ok(n) => {
-                        self.logs.export_feedback =
-                            Some((format!("Wrote {n} records to {}", dest.display()), false));
+                        self.logs.export_feedback = Some(StatusNotice::new(
+                            format!("Wrote {n} records to {}", dest.display()),
+                            false,
+                        ));
                     }
                     Err(e) => {
-                        self.logs.export_feedback = Some((e, true));
+                        self.logs.export_feedback = Some(StatusNotice::new(e, true));
                     }
                 }
             }
-            if let Some((msg, is_err)) = &self.logs.export_feedback {
-                ui.label(RichText::new(msg).size(TYPE_META).color(if *is_err {
-                    STATUS_DANGER
+            let now = Instant::now();
+            if let Some(notice) = self.logs.export_feedback.as_ref() {
+                if let Some(rem) = notice.remaining(now) {
+                    ui.ctx().request_repaint_after(rem);
+                    ui.label(
+                        RichText::new(&notice.text)
+                            .size(TYPE_META)
+                            .color(if notice.is_err {
+                                STATUS_DANGER
+                            } else {
+                                INK_SECONDARY
+                            }),
+                    );
                 } else {
-                    INK_SECONDARY
-                }));
+                    self.logs.export_feedback = None;
+                }
             }
         });
 

@@ -245,12 +245,15 @@ impl ControlCenterApp {
                     if secondary_button(ui, "Remove shadow binary", true) {
                         let res = fs::remove_file(shadow);
                         if let Ok(mut fb) = self.feedback.lock() {
-                            fb.status_msg = Some(match res {
-                                Ok(()) => (format!("Removed {}", shadow.display()), false),
-                                Err(e) => {
-                                    (format!("Could not remove {}: {e}", shadow.display()), true)
+                            match res {
+                                Ok(()) => {
+                                    fb.set_notice(format!("Removed {}", shadow.display()), false)
                                 }
-                            });
+                                Err(e) => fb.set_notice(
+                                    format!("Could not remove {}: {e}", shadow.display()),
+                                    true,
+                                ),
+                            }
                         }
                         self.refresh_system_diagnostics(ui.ctx().clone());
                     }
@@ -447,7 +450,7 @@ impl ControlCenterApp {
                     if let Err(e) = res
                         && let Ok(mut fb) = self.feedback.lock()
                     {
-                        fb.status_msg = Some((e, true));
+                        fb.set_notice(e, true);
                     }
                     self.refresh_system_diagnostics(ui.ctx().clone());
                 }
@@ -601,10 +604,10 @@ impl ControlCenterApp {
                 *guard = next;
             }
             if let Ok(mut guard) = fb.lock() {
-                guard.status_msg = Some(match outcome {
-                    Ok(msg) => (msg, false),
-                    Err(err) => (err, true),
-                });
+                match outcome {
+                    Ok(msg) => guard.set_notice(msg, false),
+                    Err(err) => guard.set_notice(err, true),
+                }
             }
             tray_busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
