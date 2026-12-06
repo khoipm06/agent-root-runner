@@ -164,7 +164,7 @@ pub(super) fn decode_ansi_c(cs: &[char]) -> (String, usize, bool) {
                 let mut digits = 1;
                 let mut value = e.to_digit(8).unwrap();
                 while digits < 3
-                    && let Some(&d) = cs.get(i + digits).filter(|c| ('0'..='7').contains(c))
+                    && let Some(&d) = cs.get(i + digits).filter(|&&c| ('0'..='7').contains(&c))
                 {
                     value = value * 8 + d.to_digit(8).unwrap();
                     digits += 1;

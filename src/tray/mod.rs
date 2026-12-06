@@ -188,6 +188,19 @@ impl ksni::Tray for RootRunnerTray {
             );
         }
 
+        let sock_gui = self.socket.clone();
+        items.push(
+            StandardItem {
+                label: "Open Control Center...".into(),
+                icon_name: "preferences-system".into(),
+                activate: Box::new(move |_| {
+                    spawn_gui(&sock_gui);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
         items.push(MenuItem::Separator);
 
         if self.armed {

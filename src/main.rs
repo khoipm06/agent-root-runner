@@ -4,6 +4,7 @@ mod cli_guardrails;
 mod daemon;
 mod executor;
 mod guardrails;
+mod gui;
 mod installer;
 mod mcp;
 mod rpc;
@@ -98,6 +99,14 @@ enum Commands {
     Guardrails {
         #[command(subcommand)]
         action: Option<GuardrailsCmd>,
+    },
+    #[command(
+        visible_alias = "ui",
+        about = "Open the native desktop Control Center window"
+    )]
+    Gui {
+        #[arg(long, value_enum, help = "Initial tab to display")]
+        tab: Option<gui::GuiTabArg>,
     },
     #[command(about = "Install daemon systemd unit, binary, autostart tray, and shell completions")]
     Install {
@@ -251,6 +260,7 @@ fn run() -> Result<i32, String> {
         Commands::Guardrails { action } => {
             cli_guardrails::guardrails_cli(cli.socket.as_deref(), action)
         }
+        Commands::Gui { tab } => gui::run_gui(&resolve_socket(cli.socket.as_deref()), tab),
         Commands::Install { completions } => installer::install(completions),
         Commands::Uninstall { purge } => installer::uninstall(purge),
         Commands::Completion { shell } => {

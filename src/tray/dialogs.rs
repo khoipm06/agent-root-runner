@@ -1,21 +1,27 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::spawn_reaped;
+use super::{spawn_reaped, spawn_user_unit};
 use crate::installer::resolve_executable_path;
 
-pub(super) fn spawn_extend(socket: &Path, extra_args: &[&str]) {
+fn spawn_pkexec_subcmd(socket: &Path, subcmd: &str, extra_args: &[&str]) {
+    // Pin the running executable's absolute path (pkexec uses root's secure PATH)
+    // and disable pkexec's tty fallback since tray actions have no controlling terminal.
     let exe = resolve_executable_path();
-    let mut args = vec![exe.to_string_lossy().into_owned()];
-    if socket != Path::new("/run/agent-root-runner/runner.sock") {
-        args.push("--socket".to_string());
-        args.push(socket.to_string_lossy().into_owned());
+    let mut cmd = Command::new("pkexec");
+    cmd.arg("--disable-internal-agent").arg(exe);
+    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
+        cmd.arg("--socket").arg(socket);
     }
-    args.push("extend".to_string());
+    cmd.arg(subcmd);
     for arg in extra_args {
-        args.push(arg.to_string());
+        cmd.arg(arg);
     }
-    let _ = spawn_reaped(Command::new("pkexec").args(&args));
+    let _ = spawn_reaped(&mut cmd);
+}
+
+pub(super) fn spawn_extend(socket: &Path, extra_args: &[&str]) {
+    spawn_pkexec_subcmd(socket, "extend", extra_args);
 }
 
 pub(super) fn prompt_custom_arm(socket: PathBuf) {
@@ -226,20 +232,7 @@ pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u6
 }
 
 pub(super) fn spawn_arm(socket: &Path, extra_args: &[&str]) {
-    // pkexec resolves its command against root's secure PATH, not the desktop
-    // session's, so a bare name can hit a stale /usr/local/bin binary that
-    // predates `tray`/`arm`. Pin the running executable's absolute path.
-    let exe = resolve_executable_path();
-    let mut args = vec![exe.to_string_lossy().into_owned()];
-    if socket != Path::new("/run/agent-root-runner/runner.sock") {
-        args.push("--socket".to_string());
-        args.push(socket.to_string_lossy().into_owned());
-    }
-    args.push("arm".to_string());
-    for arg in extra_args {
-        args.push(arg.to_string());
-    }
-    let _ = spawn_reaped(Command::new("pkexec").args(&args));
+    spawn_pkexec_subcmd(socket, "arm", extra_args);
 }
 
 pub(super) fn send_desktop_notification(summary: &str, body: &str, urgency: &str) {
@@ -255,18 +248,27 @@ pub(super) fn send_desktop_notification(summary: &str, body: &str, urgency: &str
     ]));
 }
 
-pub(super) fn spawn_guardrails(socket: &Path, extra_args: &[&str]) {
+pub(super) fn spawn_gui(socket: &Path) {
     let exe = resolve_executable_path();
-    let mut args = vec![exe.to_string_lossy().into_owned()];
-    if socket != Path::new("/run/agent-root-runner/runner.sock") {
+    let mut args = Vec::new();
+    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
         args.push("--socket".to_string());
         args.push(socket.to_string_lossy().into_owned());
     }
-    args.push("guardrails".to_string());
-    for arg in extra_args {
-        args.push(arg.to_string());
+    args.push("gui".to_string());
+
+    let uid = unsafe { libc::getuid() };
+    if spawn_user_unit(uid, &exe, &args, "Agent Root Runner Control Center", &[]) {
+        return;
     }
-    let _ = spawn_reaped(Command::new("pkexec").args(&args));
+
+    let mut cmd = Command::new(exe);
+    cmd.args(&args);
+    let _ = spawn_reaped(&mut cmd);
+}
+
+pub(super) fn spawn_guardrails(socket: &Path, extra_args: &[&str]) {
+    spawn_pkexec_subcmd(socket, "guardrails", extra_args);
 }
 
 pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
@@ -302,11 +304,7 @@ pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
                 .map(|s| s.success())
                 .unwrap_or(false)
         } else {
-            send_desktop_notification(
-                "Agent Root Runner — Dangerous Mode",
-                "Run 'sudo agent-root-runner guardrails disable-all --accept-risk' in terminal.",
-                "normal",
-            );
+            spawn_gui(&socket);
             false
         };
 

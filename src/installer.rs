@@ -6,12 +6,14 @@ use clap_complete::{
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{Cli, ShellType};
 
@@ -21,6 +23,7 @@ pub const UNIT_PATH: &str = "/etc/systemd/system/agent-root-runner.service";
 pub const BIN_PATH: &str = "/usr/local/bin/agent-root-runner";
 const BIN_TMP_PATH: &str = "/usr/local/bin/.agent-root-runner.new";
 pub const AUTOSTART_PATH: &str = "/etc/xdg/autostart/agent-root-runner-tray.desktop";
+pub const APP_DESKTOP_PATH: &str = "/usr/local/share/applications/agent-root-runner.desktop";
 pub const AUDIT_LOG_DIR: &str = "/var/log/agent-root-runner";
 pub const BASH_COMPLETION_PATH: &str =
     "/usr/local/share/bash-completion/completions/agent-root-runner";
@@ -51,6 +54,17 @@ Exec=/usr/local/bin/agent-root-runner tray
 Icon=security-high
 Terminal=false
 Categories=Utility;
+"#;
+
+pub const APP_DESKTOP: &str = r#"[Desktop Entry]
+Type=Application
+Name=Agent Root Runner
+Comment=Control Center for Agent Root Runner sessions and guardrails
+Exec=/usr/local/bin/agent-root-runner gui
+Icon=security-high
+Terminal=false
+Categories=System;Security;Utility;
+Keywords=root;sudo;agent;mcp;guardrails;
 "#;
 
 pub fn same_file_inode(a: &Path, b: &Path) -> bool {
@@ -103,17 +117,20 @@ fn remove_temp_entry(path: &Path) {
     }
 }
 
-fn install_binary_atomic(source: &Path, dest: &Path, tmp: &Path) -> Result<bool, String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+fn install_binary_atomic(source: &Path, dest: &Path, legacy_tmp: &Path) -> Result<bool, String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("Invalid destination path: {}", dest.display()))?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    remove_temp_entry(legacy_tmp);
+
     if is_same_regular_destination(source, dest) {
         fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        remove_temp_entry(tmp);
         return Ok(false);
     }
 
-    remove_temp_entry(tmp);
+    let staged = parent.join(format!(".agent-root-runner.new.{}", std::process::id()));
+    remove_temp_entry(&staged);
     let mut src_file =
         fs::File::open(source).map_err(|e| format!("Could not read executable: {e}"))?;
     let mut tmp_file = OpenOptions::new()
@@ -121,20 +138,21 @@ fn install_binary_atomic(source: &Path, dest: &Path, tmp: &Path) -> Result<bool,
         .write(true)
         .mode(0o755)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(tmp)
-        .map_err(|e| format!("Could not stage executable at {}: {e}", tmp.display()))?;
-    if let Err(e) = io::copy(&mut src_file, &mut tmp_file).and_then(|_| tmp_file.sync_all()) {
-        drop(tmp_file);
-        let _ = fs::remove_file(tmp);
+        .open(&staged)
+        .map_err(|e| format!("Could not stage executable at {}: {e}", staged.display()))?;
+    let copy_res = io::copy(&mut src_file, &mut tmp_file).and_then(|_| {
+        if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o755) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        tmp_file.sync_all()
+    });
+    drop(tmp_file);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&staged);
         return Err(format!("Could not install executable: {e}"));
     }
-    drop(tmp_file);
-    if let Err(e) = fs::set_permissions(tmp, fs::Permissions::from_mode(0o755)) {
-        let _ = fs::remove_file(tmp);
-        return Err(e.to_string());
-    }
-    if let Err(e) = fs::rename(tmp, dest) {
-        let _ = fs::remove_file(tmp);
+    if let Err(e) = fs::rename(&staged, dest) {
+        let _ = fs::remove_file(&staged);
         return Err(format!("Could not activate executable: {e}"));
     }
     Ok(true)
@@ -164,6 +182,30 @@ fn remove_legacy_completions_at(legacy_paths: &[&Path]) {
                 path.display()
             ),
         }
+    }
+}
+
+fn refresh_desktop_database_with(tool: &Path, app_dir: &Path) {
+    if !tool.is_file() || !app_dir.is_dir() {
+        return;
+    }
+    let _ = Command::new(tool)
+        .arg(app_dir)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn refresh_desktop_database() {
+    let tool = if Path::new("/usr/bin/update-desktop-database").is_file() {
+        Path::new("/usr/bin/update-desktop-database")
+    } else {
+        Path::new("/bin/update-desktop-database")
+    };
+    if let Some(app_dir) = Path::new(APP_DESKTOP_PATH).parent() {
+        refresh_desktop_database_with(tool, app_dir);
     }
 }
 
@@ -265,16 +307,26 @@ pub fn install(completions: bool) -> Result<i32, String> {
     write_secure(autostart, AUTOSTART_DESKTOP.as_bytes(), 0o644)?;
     println!("Installed autostart desktop entry: {AUTOSTART_PATH}");
 
+    let app_desktop = Path::new(APP_DESKTOP_PATH);
+    if let Some(parent) = app_desktop.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_secure(app_desktop, APP_DESKTOP.as_bytes(), 0o644)?;
+    refresh_desktop_database();
+    println!("Installed desktop application entry: {APP_DESKTOP_PATH}");
+
     if let Some(ref invoker) = invoker {
-        let user_entry = invoker
-            .home
-            .join(".config/autostart/agent-root-runner-tray.desktop");
-        if fs::symlink_metadata(&user_entry).is_ok_and(|m| m.file_type().is_file()) {
-            refresh_user_autostart_entry(&user_entry, invoker.uid, invoker.gid)?;
-            println!(
-                "Refreshed shadowing per-user autostart entry: {}",
-                user_entry.display()
-            );
+        if let Some(user_entry) = user_owned_autostart_entry(&invoker.home, invoker.uid) {
+            match refresh_user_autostart_entry(&user_entry, invoker.uid, invoker.gid) {
+                Ok(()) => println!(
+                    "Refreshed shadowing per-user autostart entry: {}",
+                    user_entry.display()
+                ),
+                Err(e) => eprintln!(
+                    "Warning: could not refresh per-user autostart entry {}: {e}",
+                    user_entry.display()
+                ),
+            }
         }
 
         let user_bin = invoker.home.join(".local/bin/agent-root-runner");
@@ -302,7 +354,7 @@ pub fn install(completions: bool) -> Result<i32, String> {
         let _ = systemctl(&["status", "agent-root-runner.service", "--no-pager"]);
         return Err("failed to start agent-root-runner.service".into());
     }
-    thread::sleep(Duration::from_millis(500));
+    wait_for_daemon_socket_ready(Path::new(crate::rpc::DEFAULT_SOCKET));
     if systemctl(&["is-active", "--quiet", "agent-root-runner.service"]) != 0 {
         let _ = systemctl(&["status", "agent-root-runner.service", "--no-pager"]);
         return Err("agent-root-runner.service is not active after start".into());
@@ -338,6 +390,7 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
         UNIT_PATH,
         BIN_PATH,
         AUTOSTART_PATH,
+        APP_DESKTOP_PATH,
         BASH_COMPLETION_PATH,
         ZSH_COMPLETION_PATH,
         FISH_COMPLETION_PATH,
@@ -354,15 +407,13 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
         }
     }
 
-    if let Some(ref invoker) = invoker {
-        let user_entry = invoker
-            .home
-            .join(".config/autostart/agent-root-runner-tray.desktop");
-        if fs::symlink_metadata(&user_entry).is_ok_and(|m| m.file_type().is_file())
-            && fs::remove_file(&user_entry).is_ok()
-        {
-            println!("Removed: {}", user_entry.display());
-        }
+    refresh_desktop_database();
+
+    if let Some(ref invoker) = invoker
+        && let Some(user_entry) = user_owned_autostart_entry(&invoker.home, invoker.uid)
+        && fs::remove_file(&user_entry).is_ok()
+    {
+        println!("Removed: {}", user_entry.display());
     }
 
     let _ = systemctl(&["daemon-reload"]);
@@ -470,16 +521,30 @@ fn render_user_autostart_entry(existing: Option<&str>) -> String {
     }
 }
 
+fn is_owned_real_dir(path: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid)
+}
+
+fn user_owned_autostart_entry(home: &Path, uid: u32) -> Option<PathBuf> {
+    let config_dir = home.join(".config");
+    let autostart_dir = config_dir.join("autostart");
+    if !is_owned_real_dir(home, uid)
+        || !is_owned_real_dir(&config_dir, uid)
+        || !is_owned_real_dir(&autostart_dir, uid)
+    {
+        return None;
+    }
+    let entry = autostart_dir.join("agent-root-runner-tray.desktop");
+    fs::symlink_metadata(&entry)
+        .ok()
+        .filter(|m| m.file_type().is_file() && m.uid() == uid)
+        .map(|_| entry)
+}
+
 fn refresh_user_autostart_entry(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
     let existing = fs::read_to_string(path).ok();
     let content = render_user_autostart_entry(existing.as_deref());
-    write_secure(path, content.as_bytes(), 0o644)?;
-    if unsafe { libc::geteuid() } == 0
-        && let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes())
-    {
-        let _ = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
-    }
-    Ok(())
+    write_secure_owned(path, content.as_bytes(), 0o644, Some((uid, gid)))
 }
 
 pub fn unit_with_admin_group(group: Option<&str>) -> String {
@@ -490,17 +555,63 @@ pub fn unit_with_admin_group(group: Option<&str>) -> String {
 }
 
 pub fn write_secure(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_secure_owned(path, bytes, mode, None)
+}
+
+fn write_secure_owned(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Cannot write {}: missing parent directory", path.display()))?;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("entry");
+    let staged = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    remove_temp_entry(&staged);
+
     let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .mode(mode)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
-    f.write_all(bytes).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())
+        .open(&staged)
+        .map_err(|e| format!("Cannot stage {}: {e}", path.display()))?;
+
+    let write_res = (|| -> io::Result<()> {
+        f.write_all(bytes)?;
+        if unsafe { libc::fchmod(f.as_raw_fd(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if let Some((uid, gid)) = owner
+            && unsafe { libc::geteuid() } == 0
+            && unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        f.sync_all()
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("Cannot write {}: {e}", path.display()));
+    }
+    fs::rename(&staged, path).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        format!("Cannot activate {}: {e}", path.display())
+    })
+}
+
+fn wait_for_daemon_socket_ready(socket: &Path) {
+    thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_millis(2300);
+    while Instant::now() < deadline {
+        if UnixStream::connect(socket).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub(crate) fn systemctl_bin() -> &'static str {
@@ -697,6 +808,84 @@ mod tests {
         // Current completion also triggers automatic completion refresh on reinstall.
         fs::write(&cur_bash, b"current-bash").unwrap();
         assert!(should_install_completions_at(false, &cur, &leg));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_database_refresh_is_best_effort_and_passes_applications_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "arr-installer-desktopdb-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = dir.join("applications");
+        fs::create_dir_all(&app_dir).unwrap();
+        let marker = dir.join("called.txt");
+        let tool = dir.join("mock-update-desktop-database");
+
+        // Missing tool is a silent no-op.
+        refresh_desktop_database_with(&tool, &app_dir);
+        assert!(!marker.exists());
+
+        // Working tool receives `app_dir` and noisy failure exit is tolerated.
+        fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        refresh_desktop_database_with(&tool, &app_dir);
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            app_dir.display().to_string()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_secure_atomically_replaces_leaf_symlink_and_rejects_symlinked_user_autostart() {
+        let uid = unsafe { libc::getuid() };
+        let dir = std::env::temp_dir().join(format!(
+            "arr-installer-secure-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Stale leaf symlink at a system unit/desktop target is atomically replaced
+        // without modifying the symlink's target file or failing with ELOOP.
+        let target = dir.join("repo-unit.service");
+        fs::write(&target, b"old-repo-unit").unwrap();
+        let unit_link = dir.join("agent-root-runner.service");
+        symlink(&target, &unit_link).unwrap();
+        write_secure(&unit_link, b"installed-unit", 0o644).unwrap();
+        assert!(
+            fs::symlink_metadata(&unit_link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(fs::read(&unit_link).unwrap(), b"installed-unit");
+        assert_eq!(fs::read(&target).unwrap(), b"old-repo-unit");
+
+        // Per-user autostart entry is accepted when `~/.config/autostart` is a real owned dir,
+        // and rejected if any component is a symlink.
+        let home = dir.join("home");
+        let autostart = home.join(".config/autostart");
+        fs::create_dir_all(&autostart).unwrap();
+        let entry = autostart.join("agent-root-runner-tray.desktop");
+        fs::write(&entry, b"[Desktop Entry]\nHidden=true\n").unwrap();
+        assert_eq!(user_owned_autostart_entry(&home, uid), Some(entry.clone()));
+
+        let fake_home = dir.join("fake-home");
+        fs::create_dir_all(fake_home.join(".config")).unwrap();
+        symlink(&autostart, fake_home.join(".config/autostart")).unwrap();
+        assert_eq!(user_owned_autostart_entry(&fake_home, uid), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
