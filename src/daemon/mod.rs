@@ -387,6 +387,22 @@ impl Daemon {
                 Some(json!({"reason":"INVALID_PARAMS"})),
             );
         }
+        if forever && quota.is_some() {
+            return rpc_error(
+                id,
+                -32602,
+                "Invalid params: 'forever' and command quota are mutually exclusive",
+                Some(json!({"reason":"INVALID_PARAMS"})),
+            );
+        }
+        if explicit && quota.is_some() {
+            return rpc_error(
+                id,
+                -32602,
+                "Invalid params: duration and command quota are mutually exclusive",
+                Some(json!({"reason":"INVALID_PARAMS"})),
+            );
+        }
         let (policy, acknowledge_risk) = match parse_policy_params(&id, &pms, "danger_mode") {
             Ok(v) => v,
             Err(err_resp) => return err_resp,

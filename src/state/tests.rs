@@ -23,25 +23,40 @@ fn machine_with_audit() -> (StateMachine, Arc<AuditLogger>, std::path::PathBuf) 
     )
 }
 #[test]
-fn extend_adds_to_deadline_without_resetting_quota_or_start_time() {
+fn extend_respects_exclusive_session_limit_mode() {
     let (m, p) = machine();
-    let before = m.arm(Some(30), Some(4), false, 0, 1).unwrap();
-    let result = m.extend(Some(10), None, 0, 2).unwrap();
-    assert_eq!(result["duration_seconds"], 40);
-    assert_eq!(result["quota_remaining"], 4);
-    assert_eq!(result["session_id"], before["session_id"]);
-    assert_eq!(result["armed_at"], before["armed_at"]);
 
-    let q_res = m.extend(None, Some(5), 0, 2).unwrap();
-    assert_eq!(q_res["duration_seconds"], 40);
-    assert_eq!(q_res["quota_remaining"], 9);
-
-    let both = m.extend(Some(20), Some(3), 0, 2).unwrap();
-    assert_eq!(both["duration_seconds"], 60);
-    assert_eq!(both["quota_remaining"], 12);
-
+    // Duration-only session: can extend time, cannot add quota or combine both.
+    let timed = m.arm(Some(30), None, false, 0, 1).unwrap();
+    let ext_time = m.extend(Some(10), None, 0, 2).unwrap();
+    assert_eq!(ext_time["duration_seconds"], 40);
+    assert!(ext_time["quota_remaining"].is_null());
+    assert_eq!(ext_time["session_id"], timed["session_id"]);
+    assert_eq!(ext_time["armed_at"], timed["armed_at"]);
+    assert_eq!(m.extend(None, Some(5), 0, 2).unwrap_err().code, -32602);
+    assert_eq!(m.extend(Some(10), Some(5), 0, 2).unwrap_err().code, -32602);
     assert_eq!(m.extend(Some(10), None, 1000, 2).unwrap_err().code, -32003);
     assert_eq!(m.extend(None, None, 0, 2).unwrap_err().code, -32602);
+
+    // Quota-only session: can extend quota, cannot extend time or combine both.
+    let quota_sess = m.arm(None, Some(4), false, 0, 1).unwrap();
+    assert!(quota_sess["duration_seconds"].is_null());
+    assert_eq!(quota_sess["forever"], false);
+    assert_eq!(quota_sess["quota_remaining"], 4);
+    let q_res = m.extend(None, Some(5), 0, 2).unwrap();
+    assert!(q_res["duration_seconds"].is_null());
+    assert_eq!(q_res["quota_remaining"], 9);
+    assert_eq!(m.extend(Some(10), None, 0, 2).unwrap_err().code, -32602);
+    assert_eq!(m.extend(Some(10), Some(3), 0, 2).unwrap_err().code, -32602);
+
+    // Unlimited (forever) session: neither time nor quota can be extended.
+    let unlimited = m.arm(None, None, true, 0, 1).unwrap();
+    assert_eq!(unlimited["forever"], true);
+    assert!(unlimited["duration_seconds"].is_null());
+    assert!(unlimited["quota_remaining"].is_null());
+    assert_eq!(m.extend(Some(10), None, 0, 2).unwrap_err().code, -32602);
+    assert_eq!(m.extend(None, Some(5), 0, 2).unwrap_err().code, -32602);
+
     let _ = fs::remove_file(p);
 }
 
@@ -58,16 +73,28 @@ fn root_auth_duration_and_forever_contract() {
         -32602
     );
     assert_eq!(m.arm(Some(2), None, true, 0, 1).unwrap_err().code, -32602);
-    let s = m.arm(None, Some(2), true, 0, 1).unwrap();
-    assert_eq!(s["forever"], true);
-    assert!(s["expires_at"].is_null());
-    assert_eq!(s["quota_remaining"], 2);
+    assert_eq!(
+        m.arm(Some(30), Some(2), false, 0, 1).unwrap_err().code,
+        -32602
+    );
+    assert_eq!(m.arm(None, Some(2), true, 0, 1).unwrap_err().code, -32602);
+
+    let q = m.arm(None, Some(2), false, 0, 1).unwrap();
+    assert_eq!(q["forever"], false);
+    assert!(q["expires_at"].is_null());
+    assert!(q["duration_seconds"].is_null());
+    assert_eq!(q["quota_remaining"], 2);
+
+    let f = m.arm(None, None, true, 0, 1).unwrap();
+    assert_eq!(f["forever"], true);
+    assert!(f["expires_at"].is_null());
+    assert!(f["quota_remaining"].is_null());
     let _ = fs::remove_file(p);
 }
 #[test]
 fn quota_refund_only_reopens_quota_lock() {
     let (m, p) = machine();
-    m.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    m.arm(None, Some(1), false, 0, 1).unwrap();
     let a = m.admit(1, 0, 0, "test", "echo x").unwrap();
     assert!(a.final_slot);
     assert_eq!(m.status().unwrap()["is_armed"], false);
@@ -76,7 +103,7 @@ fn quota_refund_only_reopens_quota_lock() {
     assert!(s["is_armed"].as_bool().unwrap());
     assert_eq!(s["quota_remaining"], 1);
     let a = m.admit(1, 0, 0, "test", "echo y").unwrap();
-    assert!(a.remaining_seconds.unwrap_or_default() > 0.);
+    assert!(a.remaining_seconds.is_none());
     m.disarm(0).unwrap();
     m.refund_quota().unwrap();
     assert_eq!(m.status().unwrap()["is_armed"], false);
@@ -86,7 +113,7 @@ fn quota_refund_only_reopens_quota_lock() {
 #[test]
 fn failed_quota_refund_audit_does_not_rearm() {
     let (m, audit, p) = machine_with_audit();
-    m.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    m.arm(None, Some(1), false, 0, 1).unwrap();
     let admission = m.admit(1, 0, 0, "test", "echo x").unwrap();
     assert!(admission.final_slot);
     assert!(!m.status().unwrap()["is_armed"].as_bool().unwrap());
@@ -104,7 +131,7 @@ fn failed_quota_refund_audit_does_not_rearm() {
 #[test]
 fn failed_quota_lock_audit_rejects_final_admission() {
     let (m, audit, p) = machine_with_audit();
-    m.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    m.arm(None, Some(1), false, 0, 1).unwrap();
     audit.fail_next_event_for_test();
 
     assert!(m.admit(1, 0, 0, "test", "echo final").is_err());
@@ -245,7 +272,7 @@ fn failed_shutdown_audit_latches_fail_closed_state() {
 fn disarm_waits_for_the_spawn_permit_and_invalidates_admission() {
     let (machine, p) = machine();
     let machine = Arc::new(machine);
-    machine.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    machine.arm(None, Some(1), false, 0, 1).unwrap();
     let admission = machine.admit(1, 0, 0, "test", "echo final").unwrap();
     let permit = machine.spawn_permit(&admission).unwrap();
 
@@ -294,7 +321,7 @@ fn expired_ordinary_admission_cannot_acquire_spawn_permit() {
 #[test]
 fn expired_final_quota_admission_cannot_acquire_spawn_permit_or_rearm() {
     let (machine, path) = machine();
-    machine.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    machine.arm(None, Some(1), false, 0, 1).unwrap();
     let admission = machine.admit(1, 0, 0, "test", "echo final").unwrap();
     assert!(admission.final_slot);
     let admission = Admission {
@@ -320,7 +347,7 @@ fn expired_final_quota_admission_cannot_acquire_spawn_permit_or_rearm() {
 #[test]
 fn explicit_disarm_invalidates_an_unspawned_final_quota_admission() {
     let (m, p) = machine();
-    m.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    m.arm(None, Some(1), false, 0, 1).unwrap();
     let admitted = m.admit(1, 0, 0, "test", "echo final").unwrap();
     assert!(admitted.final_slot);
     assert!(m.admission_valid(&admitted));
@@ -444,7 +471,7 @@ fn audit_command_copy_caps_at_exactly_512_bytes() {
 #[test]
 fn rearm_is_refused_while_an_admission_is_in_flight() {
     let (m, p) = machine();
-    m.arm(Some(30), Some(2), false, 0, 1).unwrap();
+    m.arm(None, Some(2), false, 0, 1).unwrap();
     // An admitted-but-not-yet-spawned admission already blocks re-arm:
     // the executor-error refund path must stay attributable to the
     // session that admitted the command (F10).
@@ -475,7 +502,7 @@ fn rearm_is_refused_while_an_admission_is_in_flight() {
 #[test]
 fn empty_or_nul_command_rejection_does_not_consume_quota() {
     let (m, p) = machine();
-    m.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    m.arm(None, Some(1), false, 0, 1).unwrap();
     for bad in ["", "   ", "echo \u{0} x"] {
         let error = m.admit(1, 0, 0, "test", bad).unwrap_err();
         assert!(
@@ -505,7 +532,7 @@ fn empty_or_nul_command_rejection_does_not_consume_quota() {
 #[test]
 fn invalidated_admission_is_never_audited_as_started() {
     let (m, p) = machine();
-    m.arm(Some(30), Some(2), false, 0, 1).unwrap();
+    m.arm(None, Some(2), false, 0, 1).unwrap();
     let admission = m.admit(1, 0, 0, "test", "echo x").unwrap();
     // A disarm lands between admission and process start.
     m.disarm(0).unwrap();
@@ -542,7 +569,7 @@ fn invalidated_admission_is_never_audited_as_started() {
 #[test]
 fn final_slot_admission_is_still_audited_as_started() {
     let (m, p) = machine();
-    m.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    m.arm(None, Some(1), false, 0, 1).unwrap();
     let admission = m.admit(1, 0, 0, "test", "echo final").unwrap();
     assert!(admission.final_slot);
     // QUOTA_LOCK disarmed the machine, but the final-slot admission
@@ -671,7 +698,7 @@ fn session_guardrails_require_risk_ack_bump_generation_and_reset_on_disarm_or_ex
         -32602
     );
 
-    m.arm(Some(30), Some(2), false, 0, 1).unwrap();
+    m.arm(None, Some(2), false, 0, 1).unwrap();
     let (initial_policy, gen_before) = m.active_guardrail_policy().unwrap();
     assert!(!initial_policy.has_any_bypass());
 

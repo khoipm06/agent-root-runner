@@ -101,15 +101,7 @@ pub(crate) struct DaemonSnapshot {
 pub(crate) enum ArmLimitMode {
     DurationOnly,
     QuotaOnly,
-    DurationAndQuota,
     Forever,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExtendMode {
-    Duration,
-    Quota,
-    Both,
 }
 
 #[derive(Clone)]
@@ -147,7 +139,6 @@ pub(crate) struct ControlCenterApp {
     pub(crate) arm_limit_mode: ArmLimitMode,
     pub(crate) arm_minutes: u64,
     pub(crate) arm_quota: u64,
-    pub(crate) extend_mode: ExtendMode,
     pub(crate) extend_minutes: u64,
     pub(crate) extend_quota: u64,
 
@@ -237,7 +228,6 @@ pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, Str
                 arm_limit_mode: ArmLimitMode::DurationOnly,
                 arm_minutes: 15,
                 arm_quota: 10,
-                extend_mode: ExtendMode::Duration,
                 extend_minutes: 10,
                 extend_quota: 10,
                 staged_danger_mode: false,
@@ -404,20 +394,20 @@ impl ControlCenterApp {
 
             if snap.armed {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let rem_text = if snap.forever {
-                        "Time: unlimited".to_string()
-                    } else {
+                    let limit_summary = if snap.forever {
+                        "Unlimited session".to_string()
+                    } else if snap.duration_seconds.is_some() {
                         format!(
-                            "Time: {}",
+                            "Time: {}   ·   Commands: unlimited",
                             format_seconds(snap.remaining_sec_display.unwrap_or(0))
                         )
-                    };
-                    let quota_text = match snap.quota_remaining {
-                        Some(q) => format!("Quota: {q} left"),
-                        None => "Quota: unlimited".to_string(),
+                    } else if let Some(q) = snap.quota_remaining {
+                        format!("Quota: {q} left   ·   Time: unlimited")
+                    } else {
+                        "Active session".to_string()
                     };
                     ui.label(
-                        RichText::new(format!("{rem_text}   ·   {quota_text}"))
+                        RichText::new(limit_summary)
                             .monospace()
                             .size(TYPE_META)
                             .color(INK_SECONDARY),
@@ -817,26 +807,33 @@ mod tests {
     }
 
     #[test]
-    fn rpc_arm_params_builder_encodes_limits_and_danger_mode() {
+    fn rpc_arm_params_builder_encodes_exclusive_limits_and_danger_mode() {
         let mut disabled = BTreeSet::new();
         disabled.insert("evasion".to_string());
-        let p = build_rpc_arm_params(
-            &[
-                "--duration".into(),
-                "600".into(),
-                "--quota".into(),
-                "15".into(),
-            ],
+        let p_dur =
+            build_rpc_arm_params(&["--duration".into(), "600".into()], false, &disabled, true);
+        assert_eq!(p_dur["duration_seconds"], 600);
+        assert!(p_dur.get("quota").is_none());
+        assert_eq!(p_dur["forever"], false);
+        assert_eq!(p_dur["danger_mode"], false);
+        assert_eq!(p_dur["disabled_categories"], json!(["evasion"]));
+        assert_eq!(p_dur["acknowledge_risk"], true);
+
+        let p_quota = build_rpc_arm_params(
+            &["--quota".into(), "15".into()],
             false,
-            &disabled,
-            true,
+            &BTreeSet::new(),
+            false,
         );
-        assert_eq!(p["duration_seconds"], 600);
-        assert_eq!(p["quota"], 15);
-        assert_eq!(p["forever"], false);
-        assert_eq!(p["danger_mode"], false);
-        assert_eq!(p["disabled_categories"], json!(["evasion"]));
-        assert_eq!(p["acknowledge_risk"], true);
+        assert_eq!(p_quota["quota"], 15);
+        assert!(p_quota.get("duration_seconds").is_none());
+        assert_eq!(p_quota["forever"], false);
+
+        let p_forever = build_rpc_arm_params(&["--forever".into()], true, &BTreeSet::new(), true);
+        assert_eq!(p_forever["forever"], true);
+        assert!(p_forever.get("duration_seconds").is_none());
+        assert!(p_forever.get("quota").is_none());
+        assert_eq!(p_forever["danger_mode"], true);
     }
 
     #[test]

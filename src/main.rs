@@ -55,17 +55,21 @@ enum Commands {
     Arm {
         #[arg(
             long,
-            conflicts_with = "forever",
-            help = "Arming duration in seconds (default: 900; maximum: 86400)"
+            conflicts_with_all = ["forever", "quota"],
+            help = "Arming duration in seconds with unlimited commands (default: 900; maximum: 86400)"
         )]
         duration: Option<u64>,
         #[arg(
             long,
-            conflicts_with = "duration",
-            help = "Arm without a time limit; manual disarm, quota exhaustion, or daemon restart ends the session"
+            conflicts_with_all = ["duration", "quota"],
+            help = "Arm without time or command limits; manual disarm or daemon restart ends the session"
         )]
         forever: bool,
-        #[arg(long, help = "Maximum admitted commands before automatic disarm")]
+        #[arg(
+            long,
+            conflicts_with_all = ["duration", "forever"],
+            help = "Maximum admitted commands before automatic disarm (unlimited time)"
+        )]
         quota: Option<u64>,
         #[arg(
             long,
@@ -86,9 +90,17 @@ enum Commands {
     },
     #[command(about = "Extend an active arm session's duration or command quota (requires root)")]
     Extend {
-        #[arg(long, help = "Additional seconds to extend the active arm session")]
+        #[arg(
+            long,
+            conflicts_with = "quota",
+            help = "Additional seconds to extend a time-limited arm session"
+        )]
         seconds: Option<u64>,
-        #[arg(long, help = "Additional command quota to extend")]
+        #[arg(
+            long,
+            conflicts_with = "seconds",
+            help = "Additional command quota to extend a quota-limited arm session"
+        )]
         quota: Option<u64>,
     },
     #[command(about = "Disarm the daemon immediately and terminate in-flight commands")]
@@ -238,11 +250,10 @@ fn run() -> Result<i32, String> {
 
             let mut p = Map::new();
             p.insert("forever".into(), json!(forever));
-            if !forever {
-                p.insert("duration_seconds".into(), json!(duration.unwrap_or(900)));
-            }
             if let Some(q) = quota {
                 p.insert("quota".into(), json!(q));
+            } else if !forever {
+                p.insert("duration_seconds".into(), json!(duration.unwrap_or(900)));
             }
             if has_bypass {
                 p.insert("danger_mode".into(), json!(danger_mode));

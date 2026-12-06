@@ -58,12 +58,17 @@ impl Harness {
         panic!("native daemon socket did not become ready")
     }
     pub fn arm(&self, duration: u64, quota: Option<u64>) -> Value {
-        let mut p = json!({"duration_seconds":duration});
-        if let Some(q) = quota {
-            p["quota"] = json!(q)
-        }
+        let p = match quota {
+            Some(q) => json!({"quota": q}),
+            None => json!({"duration_seconds": duration}),
+        };
         let r = call(&self.socket, "arm", p).unwrap();
         assert!(r.get("error").is_none(), "arm failed: {r}");
+        r["result"].clone()
+    }
+    pub fn arm_forever(&self) -> Value {
+        let r = call(&self.socket, "arm", json!({"forever": true})).unwrap();
+        assert!(r.get("error").is_none(), "arm forever failed: {r}");
         r["result"].clone()
     }
 }

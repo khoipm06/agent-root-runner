@@ -26,9 +26,9 @@ fn paired_backtick_command_does_not_crash_daemon() {
 }
 
 #[test]
-fn finite_arm_bounds_its_final_quota_command() {
+fn finite_arm_bounds_its_in_flight_command() {
     let h = Harness::start(true);
-    h.arm(1, Some(1));
+    h.arm(1, None);
     let start = Instant::now();
     let r = call(
         &h.socket,

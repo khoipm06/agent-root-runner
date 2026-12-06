@@ -178,7 +178,7 @@ fn missing_or_blank_command_is_rejected_without_consuming_a_quota_slot() {
     fs::create_dir_all(&root).unwrap();
     let audit = root.join("audit.log");
     let (daemon, state) = exec_rpc_test_daemon(&audit);
-    state.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    state.arm(None, Some(1), false, 0, 1).unwrap();
     let peer = test_peer();
 
     for params in [Map::new(), {
@@ -241,7 +241,7 @@ fn over_length_command_is_rejected_before_any_audit_write() {
             .contains("EXEC_REJECTED")
     );
 
-    state.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    state.arm(None, Some(1), false, 0, 1).unwrap();
     let response = daemon.exec_rpc(json!(2), params, &peer);
     assert_eq!(response["error"]["code"], -32602);
     let status = state.status().unwrap();
@@ -334,23 +334,58 @@ fn daemon_handles_extend_rpc_with_quota_and_time() {
     let (daemon, state) = exec_rpc_test_daemon(&audit);
     let peer = test_peer();
 
-    state.arm(Some(30), Some(3), false, 0, 1).unwrap();
+    // Duration session: extend seconds succeeds; quota or combined extend rejected.
+    state.arm(Some(30), None, false, 0, 1).unwrap();
 
-    let req = json!({
+    let req_sec = json!({
         "jsonrpc": "2.0",
         "id": 2,
+        "method": "extend",
+        "params": { "seconds": 20 }
+    })
+    .to_string();
+    let response = daemon.dispatch(&req_sec, &peer);
+    assert!(response["error"].is_null());
+    assert_eq!(response["result"]["duration_seconds"], 50);
+    assert!(response["result"]["quota_remaining"].is_null());
+
+    let req_both = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
         "method": "extend",
         "params": { "seconds": 20, "quota": 5 }
     })
     .to_string();
-    let response = daemon.dispatch(&req, &peer);
-    assert!(response["error"].is_null());
-    assert_eq!(response["result"]["duration_seconds"], 50);
-    assert_eq!(response["result"]["quota_remaining"], 8);
+    assert_eq!(daemon.dispatch(&req_both, &peer)["error"]["code"], -32602);
+
+    // Quota session: extend quota succeeds; seconds extend rejected.
+    state.arm(None, Some(3), false, 0, 1).unwrap();
+    let req_quota = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "extend",
+        "params": { "quota": 5 }
+    })
+    .to_string();
+    let q_resp = daemon.dispatch(&req_quota, &peer);
+    assert!(q_resp["error"].is_null());
+    assert!(q_resp["result"]["duration_seconds"].is_null());
+    assert_eq!(q_resp["result"]["quota_remaining"], 8);
+    assert_eq!(daemon.dispatch(&req_sec, &peer)["error"]["code"], -32602);
+
+    // Dual-limit arm RPC rejected.
+    let dual_arm = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "arm",
+        "params": { "duration_seconds": 30, "quota": 3 }
+    })
+    .to_string();
+    assert_eq!(daemon.dispatch(&dual_arm, &peer)["error"]["code"], -32602);
 
     let mut unprivileged = peer.clone();
     unprivileged.uid = 1000;
-    let denied = daemon.dispatch(&req, &unprivileged);
+    let denied = daemon.dispatch(&req_quota, &unprivileged);
     assert_eq!(denied["error"]["code"], -32003);
 
     fs::remove_dir_all(&root).unwrap();
@@ -368,7 +403,7 @@ fn invalid_env_is_rejected_before_admission_without_exec_start_or_quota_refund_n
     let (daemon, state) = exec_rpc_test_daemon(&audit);
     let peer = test_peer();
 
-    state.arm(Some(30), Some(1), false, 0, 1).unwrap();
+    state.arm(None, Some(1), false, 0, 1).unwrap();
     let mut params = Map::new();
     params.insert("command".into(), json!("true"));
     params.insert("env".into(), json!({"LD_PRELOAD": "/tmp/evil.so"}));
@@ -395,7 +430,7 @@ fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed(
     let audit = root.join("audit.log");
     let (daemon, state) = exec_rpc_test_daemon(&audit);
     let daemon = Arc::new(daemon);
-    state.arm(Some(60), Some(40), false, 0, 1).unwrap();
+    state.arm(None, Some(40), false, 0, 1).unwrap();
 
     let d_exec = Arc::clone(&daemon);
     let exec_worker = std::thread::spawn(move || {

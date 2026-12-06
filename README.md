@@ -66,15 +66,18 @@ daemon instance.
 ## Quick Start
 
 ```bash
-# Arm for 15 minutes and 20 commands under Full Protection
-sudo agent-root-runner arm --duration 900 --quota 20
+# Arm for 15 minutes (unlimited commands), OR by command quota (unlimited time), OR unlimited
+sudo agent-root-runner arm --duration 900
+sudo agent-root-runner arm --quota 20
+sudo agent-root-runner arm --forever
 
 # Check daemon, session, and guardrail state
 agent-root-runner status
 agent-root-runner status --json
 
-# Extend active session duration and/or command quota
-sudo agent-root-runner extend --seconds 600 --quota 10
+# Extend the active session's bound (seconds for duration sessions, quota for quota sessions)
+sudo agent-root-runner extend --seconds 600
+sudo agent-root-runner extend --quota 10
 
 # Execute a privileged command
 agent-root-runner exec --workdir "$PWD" -- dnf install -y ripgrep
@@ -85,11 +88,13 @@ sudo agent-root-runner disarm
 
 ### `arm` & `exec` Options
 
+`--duration`, `--quota`, and `--forever` are mutually exclusive:
+
 | Command | Option | Meaning |
 |---|---|---|
-| `arm` | `--duration <sec>` | Session timeout (`1..=86400`, default `900`) |
-| `arm` | `--quota <n>` | Maximum admitted commands before automatic disarm |
-| `arm` | `--forever` | No time limit; ends on manual disarm, quota exhaustion, or restart |
+| `arm` | `--duration <sec>` | Time-limited session (`1..=86400`, default `900`) with unlimited commands |
+| `arm` | `--quota <n>` | Command-limited session with unlimited time |
+| `arm` | `--forever` | Unlimited session (no time or command limit) until manual disarm or restart |
 | `arm` | `--disable-guardrails <cats>` | Comma-separated guardrail category IDs to bypass for this session |
 | `arm` | `--danger-mode` | Skip all guardrails, env blacklists, and child `rlimit` caps |
 | `arm` | `--accept-risk` | Non-interactively confirm responsibility when bypassing guardrails |

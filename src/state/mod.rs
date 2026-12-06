@@ -141,7 +141,12 @@ impl StateMachine {
         }
         if extra_seconds.is_none() && extra_quota.is_none() {
             return Err(RpcError::invalid(
-                "extension must specify positive seconds and/or quota",
+                "extension must specify positive seconds or quota",
+            ));
+        }
+        if extra_seconds.is_some() && extra_quota.is_some() {
+            return Err(RpcError::invalid(
+                "extension cannot combine seconds and quota; extend only the active session limit",
             ));
         }
         if let Some(sec) = extra_seconds
@@ -182,7 +187,7 @@ impl StateMachine {
             let (new_duration, added_sec) = if let Some(sec) = extra_seconds {
                 let Some(duration) = session.duration else {
                     return Err(RpcError::invalid(
-                        "Cannot extend time on an unlimited ARM session",
+                        "Cannot extend time on a session without a time limit",
                     ));
                 };
                 let new_duration = duration.saturating_add(sec).min(MAX_DURATION_SECONDS);
@@ -195,10 +200,15 @@ impl StateMachine {
             };
 
             let (new_left, added_q) = if let Some(q) = extra_quota {
+                let Some(current_quota) = session.quota else {
+                    return Err(RpcError::invalid(
+                        "Cannot extend command quota on a session without a command quota",
+                    ));
+                };
                 let curr_left = session.left.unwrap_or(0);
                 let updated = curr_left.saturating_add(q);
                 session.left = Some(updated);
-                session.quota = Some(session.quota.unwrap_or(0).saturating_add(q));
+                session.quota = Some(current_quota.saturating_add(q));
                 (Some(updated), q)
             } else {
                 (session.left, 0)
@@ -286,7 +296,22 @@ impl StateMachine {
                 "'forever' and a duration are mutually exclusive",
             ));
         }
-        let duration = if forever {
+        if forever && quota.is_some() {
+            return Err(RpcError::invalid(
+                "'forever' and command quota are mutually exclusive",
+            ));
+        }
+        if duration.is_some() && quota.is_some() {
+            return Err(RpcError::invalid(
+                "duration and command quota are mutually exclusive",
+            ));
+        }
+        if quota == Some(0) {
+            return Err(RpcError::invalid(
+                "quota must be a positive integer >= 1 or None",
+            ));
+        }
+        let duration = if forever || quota.is_some() {
             None
         } else {
             let n = duration.unwrap_or(DEFAULT_DURATION_SECONDS);
@@ -302,11 +327,6 @@ impl StateMachine {
             }
             Some(n)
         };
-        if quota == Some(0) {
-            return Err(RpcError::invalid(
-                "quota must be a positive integer >= 1 or None",
-            ));
-        }
         let now = SystemTime::now();
         let id = format!(
             "arm_{}_{}",
@@ -361,7 +381,7 @@ impl StateMachine {
         let dv = duration.map(|d| json!(d)).unwrap_or(Value::Null);
         let mut arm_audit = object(&[
             ("session_id", json!(id)),
-            ("forever", json!(forever)),
+            ("forever", json!(duration.is_none() && quota.is_none())),
             ("duration_seconds", dv.clone()),
             ("timeout_seconds", dv),
             ("quota", quota.map(|q| json!(q)).unwrap_or(Value::Null)),

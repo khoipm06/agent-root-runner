@@ -26,8 +26,7 @@ pub(super) fn spawn_extend(socket: &Path, extra_args: &[&str]) {
 
 pub(super) fn prompt_custom_arm(socket: PathBuf) {
     std::thread::spawn(move || {
-        if let Some((duration, quota)) = show_custom_dialog("Agent Root Runner - Custom ARM", true)
-        {
+        if let Some((duration, quota)) = show_custom_arm_dialog("Agent Root Runner - Custom ARM") {
             let mut args = Vec::new();
             if let Some(d) = duration {
                 if d == 0 {
@@ -37,7 +36,6 @@ pub(super) fn prompt_custom_arm(socket: PathBuf) {
                     args.push(d.to_string());
                 }
             } else if let Some(q) = quota {
-                args.push("--forever".to_string());
                 args.push("--quota".to_string());
                 args.push(q.to_string());
             } else {
@@ -49,43 +47,79 @@ pub(super) fn prompt_custom_arm(socket: PathBuf) {
     });
 }
 
-pub(super) fn prompt_custom_extend(socket: PathBuf) {
+pub(super) fn prompt_custom_extend(socket: PathBuf, is_duration: bool) {
     std::thread::spawn(move || {
-        if let Some((seconds, quota)) = show_custom_dialog("Agent Root Runner - Extend ARM", false)
-        {
-            let mut args = Vec::new();
-            if let Some(s) = seconds {
-                if s > 0 {
-                    args.push("--seconds".to_string());
-                    args.push(s.to_string());
-                }
-            } else if let Some(q) = quota
-                && q > 0
-            {
-                args.push("--quota".to_string());
-                args.push(q.to_string());
-            }
-            if !args.is_empty() {
-                let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                spawn_extend(&socket, &args_ref);
+        let title = if is_duration {
+            "Agent Root Runner - Extend Time"
+        } else {
+            "Agent Root Runner - Extend Quota"
+        };
+        let prompt = if is_duration {
+            "Additional minutes to add:"
+        } else {
+            "Additional command quota to add:"
+        };
+        let default_val = if is_duration { "10" } else { "5" };
+        if let Some(val) = prompt_positive_number(title, prompt, default_val) {
+            if is_duration {
+                let secs = val.saturating_mul(60).to_string();
+                spawn_extend(&socket, &["--seconds", &secs]);
+            } else {
+                let q = val.to_string();
+                spawn_extend(&socket, &["--quota", &q]);
             }
         }
     });
 }
 
-pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u64>, Option<u64>)> {
+fn prompt_positive_number(title: &str, prompt: &str, default_val: &str) -> Option<u64> {
+    let raw = if Path::new("/usr/bin/kdialog").exists() {
+        let out = Command::new("kdialog")
+            .args(["--title", title, "--inputbox", prompt, default_val])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else if Path::new("/usr/bin/zenity").exists() {
+        let out = Command::new("zenity")
+            .args([
+                "--entry",
+                &format!("--title={title}"),
+                &format!("--text={prompt}"),
+                &format!("--entry-text={default_val}"),
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else {
+        send_desktop_notification(
+            title,
+            "Please use 'sudo agent-root-runner extend' in terminal.",
+            "normal",
+        );
+        return None;
+    };
+    raw.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+pub(super) fn show_custom_arm_dialog(title: &str) -> Option<(Option<u64>, Option<u64>)> {
     if Path::new("/usr/bin/kdialog").exists() {
         let type_out = Command::new("kdialog")
             .args([
                 "--title",
                 title,
                 "--radiolist",
-                "Select limit type:",
+                "Select limit type (mutually exclusive):",
                 "time",
-                "Duration (Minutes)",
+                "Duration (Minutes, unlimited commands)",
                 "on",
                 "quota",
-                "Command Quota (Count)",
+                "Command Quota (Count, unlimited time)",
                 "off",
             ])
             .output()
@@ -96,40 +130,20 @@ pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u6
         let choice = String::from_utf8_lossy(&type_out.stdout).trim().to_string();
 
         if choice == "quota" {
-            let prompt = if is_arm {
-                "Command quota limit (number of commands):"
-            } else {
-                "Additional command quota to add:"
-            };
-            let out = Command::new("kdialog")
-                .args([
-                    "--title",
-                    title,
-                    "--inputbox",
-                    prompt,
-                    if is_arm { "10" } else { "5" },
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let quota_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let quota = quota_str.parse::<u64>().ok().filter(|&q| q > 0);
-            Some((None, quota))
+            let quota = prompt_positive_number(
+                title,
+                "Command quota limit (number of commands, unlimited time):",
+                "10",
+            )?;
+            Some((None, Some(quota)))
         } else {
-            let prompt = if is_arm {
-                "Duration in minutes (0 or empty for forever):"
-            } else {
-                "Additional minutes to add:"
-            };
             let out = Command::new("kdialog")
                 .args([
                     "--title",
                     title,
                     "--inputbox",
-                    prompt,
-                    if is_arm { "15" } else { "10" },
+                    "Duration in minutes (0 or empty for unlimited):",
+                    "15",
                 ])
                 .output()
                 .ok()?;
@@ -138,7 +152,7 @@ pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u6
             }
             let dur_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let duration = if dur_str.is_empty() || dur_str == "0" {
-                if is_arm { Some(0) } else { None }
+                Some(0)
             } else if let Ok(mins) = dur_str.parse::<u64>() {
                 Some(mins.saturating_mul(60))
             } else {
@@ -152,17 +166,17 @@ pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u6
                 "--list",
                 "--radiolist",
                 &format!("--title={title}"),
-                "--text=Select limit type:",
+                "--text=Select limit type (mutually exclusive):",
                 "--column=",
                 "--column=Type",
                 "--column=ID",
                 "--hide-column=3",
                 "--print-column=3",
                 "TRUE",
-                "Duration (Minutes)",
+                "Duration (Minutes, unlimited commands)",
                 "time",
                 "FALSE",
-                "Command Quota (Count)",
+                "Command Quota (Count, unlimited time)",
                 "quota",
             ])
             .output()
@@ -173,38 +187,19 @@ pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u6
         let choice = String::from_utf8_lossy(&type_out.stdout).trim().to_string();
 
         if choice == "quota" {
-            let prompt = if is_arm {
-                "Command quota limit (number of commands):"
-            } else {
-                "Additional command quota to add:"
-            };
-            let out = Command::new("zenity")
-                .args([
-                    "--entry",
-                    &format!("--title={title}"),
-                    &format!("--text={prompt}"),
-                    &format!("--entry-text={}", if is_arm { "10" } else { "5" }),
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let quota_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let quota = quota_str.parse::<u64>().ok().filter(|&q| q > 0);
-            Some((None, quota))
+            let quota = prompt_positive_number(
+                title,
+                "Command quota limit (number of commands, unlimited time):",
+                "10",
+            )?;
+            Some((None, Some(quota)))
         } else {
-            let prompt = if is_arm {
-                "Duration in minutes (0 or empty for forever):"
-            } else {
-                "Additional minutes to add:"
-            };
             let out = Command::new("zenity")
                 .args([
                     "--entry",
                     &format!("--title={title}"),
-                    &format!("--text={prompt}"),
-                    &format!("--entry-text={}", if is_arm { "15" } else { "10" }),
+                    "--text=Duration in minutes (0 or empty for unlimited):",
+                    "--entry-text=15",
                 ])
                 .output()
                 .ok()?;
@@ -213,7 +208,7 @@ pub(super) fn show_custom_dialog(title: &str, is_arm: bool) -> Option<(Option<u6
             }
             let dur_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let duration = if dur_str.is_empty() || dur_str == "0" {
-                if is_arm { Some(0) } else { None }
+                Some(0)
             } else if let Ok(mins) = dur_str.parse::<u64>() {
                 Some(mins.saturating_mul(60))
             } else {

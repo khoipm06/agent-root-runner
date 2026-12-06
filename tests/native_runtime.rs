@@ -45,7 +45,7 @@ fn native_daemon_preserves_rpc_state_execution_and_disarm_contracts() {
     assert_eq!(rejected["error"]["code"], -32001);
     assert_eq!(rejected["error"]["data"]["reason"], "DISARMED");
 
-    let armed = h.arm(30, Some(3));
+    let armed = h.arm(30, None);
     let expected_arm = [
         "state",
         "is_armed",
@@ -67,11 +67,27 @@ fn native_daemon_preserves_rpc_state_execution_and_disarm_contracts() {
         assert!(armed.get(key).is_some(), "arm result is missing {key}");
     }
     assert_eq!(armed["state"], "ARMED");
+    assert_eq!(armed["forever"], false);
     assert_eq!(armed["duration_seconds"], 30);
-    assert_eq!(armed["quota_remaining"], 3);
+    assert!(armed["quota_remaining"].is_null());
     assert!(armed["session_id"].as_str().unwrap().starts_with("arm_"));
     assert!(armed["armed_at"].as_str().unwrap().ends_with('Z'));
     assert!(armed["expires_at"].as_str().unwrap().ends_with('Z'));
+
+    let quota_armed = h.arm(0, Some(3));
+    assert_eq!(quota_armed["state"], "ARMED");
+    assert_eq!(quota_armed["forever"], false);
+    assert!(quota_armed["duration_seconds"].is_null());
+    assert!(quota_armed["expires_at"].is_null());
+    assert_eq!(quota_armed["quota_remaining"], 3);
+
+    let unlimited = h.arm_forever();
+    assert_eq!(unlimited["state"], "ARMED");
+    assert_eq!(unlimited["forever"], true);
+    assert!(unlimited["duration_seconds"].is_null());
+    assert!(unlimited["quota_remaining"].is_null());
+
+    let armed = h.arm(30, None);
 
     let execution = call(&h.socket, "exec", json!({"command":"id"})).unwrap();
     assert_eq!(execution["result"]["exit_code"], 0);

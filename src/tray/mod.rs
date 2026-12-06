@@ -71,9 +71,11 @@ impl ksni::Tray for RootRunnerTray {
                 ""
             };
             if self.forever {
-                format!("ARMED (Forever){suffix}")
+                format!("ARMED (Unlimited){suffix}")
             } else if let Some(rem) = self.remaining_seconds {
                 format!("ARMED ({rem}s){suffix}")
+            } else if let Some(q) = self.quota_remaining {
+                format!("ARMED ({q} cmds){suffix}")
             } else {
                 format!("ARMED{suffix}")
             }
@@ -104,14 +106,14 @@ impl ksni::Tray for RootRunnerTray {
         let description = if !self.available {
             "Daemon is unreachable".into()
         } else if self.armed {
-            let time_str = if self.forever {
-                "No time limit".into()
+            let limit_str = if self.forever {
+                "Unlimited (no time or command limit)".into()
+            } else if let Some(rem) = self.remaining_seconds {
+                format!("{rem}s remaining\nUnlimited commands")
+            } else if let Some(q) = self.quota_remaining {
+                format!("{q} commands left\nUnlimited time")
             } else {
-                format!("{}s remaining", self.remaining_seconds.unwrap_or(0))
-            };
-            let quota_str = match self.quota_remaining {
-                Some(q) => format!("{q} commands left"),
-                None => "Unlimited quota".into(),
+                "Active session".into()
             };
             let gr_str = if self.danger_mode {
                 "Dangerous Mode: all guardrails skipped".into()
@@ -120,7 +122,7 @@ impl ksni::Tray for RootRunnerTray {
             } else {
                 "All guardrails active".into()
             };
-            format!("Privileged execution enabled\n{time_str}\n{quota_str}\n{gr_str}")
+            format!("Privileged execution enabled\n{limit_str}\n{gr_str}")
         } else {
             "Privileged execution is disabled".into()
         };
@@ -140,12 +142,13 @@ impl ksni::Tray for RootRunnerTray {
             "Status: Daemon Offline".to_string()
         } else if self.armed {
             if self.forever {
-                "Status: ARMED (Forever)".to_string()
+                "Status: ARMED (Unlimited)".to_string()
+            } else if let Some(rem) = self.remaining_seconds {
+                format!("Status: ARMED ({rem}s left · Unlimited commands)")
+            } else if let Some(q) = self.quota_remaining {
+                format!("Status: ARMED ({q} commands left · Unlimited time)")
             } else {
-                format!(
-                    "Status: ARMED ({}s left)",
-                    self.remaining_seconds.unwrap_or(0)
-                )
+                "Status: ARMED".to_string()
             }
         } else {
             "Status: DISARMED".to_string()
@@ -161,16 +164,6 @@ impl ksni::Tray for RootRunnerTray {
         );
 
         if self.armed {
-            if let Some(quota) = self.quota_remaining {
-                items.push(
-                    StandardItem {
-                        label: format!("Quota: {quota} remaining"),
-                        enabled: false,
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
             let gr_label = if self.danger_mode {
                 "Guardrails: Dangerous Mode (All Off)".to_string()
             } else if self.disabled_guardrails_count > 0 {
@@ -204,72 +197,85 @@ impl ksni::Tray for RootRunnerTray {
         items.push(MenuItem::Separator);
 
         if self.armed {
-            let sock_5 = self.socket.clone();
-            items.push(
-                StandardItem {
-                    label: "Extend (+5 minutes)".into(),
-                    icon_name: "document-revert".into(),
-                    enabled: !self.forever,
-                    activate: Box::new(move |_| {
-                        spawn_extend(&sock_5, &["--seconds", "300"]);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            if self.remaining_seconds.is_some() {
+                let sock_5 = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Extend (+5 minutes)".into(),
+                        icon_name: "document-revert".into(),
+                        activate: Box::new(move |_| {
+                            spawn_extend(&sock_5, &["--seconds", "300"]);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
 
-            let sock_15 = self.socket.clone();
-            items.push(
-                StandardItem {
-                    label: "Extend (+15 minutes)".into(),
-                    icon_name: "document-revert".into(),
-                    enabled: !self.forever,
-                    activate: Box::new(move |_| {
-                        spawn_extend(&sock_15, &["--seconds", "900"]);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+                let sock_15 = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Extend (+15 minutes)".into(),
+                        icon_name: "document-revert".into(),
+                        activate: Box::new(move |_| {
+                            spawn_extend(&sock_15, &["--seconds", "900"]);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
 
-            let sock_q5 = self.socket.clone();
-            items.push(
-                StandardItem {
-                    label: "Extend (+5 commands)".into(),
-                    icon_name: "list-add".into(),
-                    activate: Box::new(move |_| {
-                        spawn_extend(&sock_q5, &["--quota", "5"]);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+                let sock_ext_custom = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Extend (Custom minutes...)".into(),
+                        icon_name: "configure".into(),
+                        activate: Box::new(move |_| {
+                            prompt_custom_extend(sock_ext_custom.clone(), true);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            } else if self.quota_remaining.is_some() {
+                let sock_q5 = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Extend (+5 commands)".into(),
+                        icon_name: "list-add".into(),
+                        activate: Box::new(move |_| {
+                            spawn_extend(&sock_q5, &["--quota", "5"]);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
 
-            let sock_q10 = self.socket.clone();
-            items.push(
-                StandardItem {
-                    label: "Extend (+10 commands)".into(),
-                    icon_name: "list-add".into(),
-                    activate: Box::new(move |_| {
-                        spawn_extend(&sock_q10, &["--quota", "10"]);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+                let sock_q10 = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Extend (+10 commands)".into(),
+                        icon_name: "list-add".into(),
+                        activate: Box::new(move |_| {
+                            spawn_extend(&sock_q10, &["--quota", "10"]);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
 
-            let sock_ext_custom = self.socket.clone();
-            items.push(
-                StandardItem {
-                    label: "Extend (Custom...)".into(),
-                    icon_name: "configure".into(),
-                    activate: Box::new(move |_| {
-                        prompt_custom_extend(sock_ext_custom.clone());
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+                let sock_ext_custom = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Extend (Custom commands...)".into(),
+                        icon_name: "configure".into(),
+                        activate: Box::new(move |_| {
+                            prompt_custom_extend(sock_ext_custom.clone(), false);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
 
             if self.danger_mode || self.disabled_guardrails_count > 0 {
                 let sock_restore = self.socket.clone();
@@ -345,7 +351,7 @@ impl ksni::Tray for RootRunnerTray {
                     label: "ARM (5 commands)".into(),
                     icon_name: "security-high".into(),
                     activate: Box::new(move |_| {
-                        spawn_arm(&sock_q5, &["--forever", "--quota", "5"]);
+                        spawn_arm(&sock_q5, &["--quota", "5"]);
                     }),
                     ..Default::default()
                 }
@@ -358,7 +364,7 @@ impl ksni::Tray for RootRunnerTray {
                     label: "ARM (10 commands)".into(),
                     icon_name: "security-high".into(),
                     activate: Box::new(move |_| {
-                        spawn_arm(&sock_q10, &["--forever", "--quota", "10"]);
+                        spawn_arm(&sock_q10, &["--quota", "10"]);
                     }),
                     ..Default::default()
                 }
@@ -368,7 +374,7 @@ impl ksni::Tray for RootRunnerTray {
             let sock_forever = self.socket.clone();
             items.push(
                 StandardItem {
-                    label: "ARM (Forever)".into(),
+                    label: "ARM (Unlimited)".into(),
                     icon_name: "security-high".into(),
                     activate: Box::new(move |_| {
                         spawn_arm(&sock_forever, &["--forever"]);
@@ -544,27 +550,47 @@ mod tests {
     use ksni::Tray;
 
     #[test]
-    fn forever_session_disables_time_extension_items_in_menu() {
-        let mut tray = RootRunnerTray::new(PathBuf::from("/tmp/arr-test.sock"));
-        tray.available = true;
-        tray.armed = true;
-        tray.forever = true;
+    fn armed_tray_menu_shows_only_extensions_matching_active_limit_mode() {
+        let collect_labels = |tray: &RootRunnerTray| -> Vec<String> {
+            tray.menu()
+                .into_iter()
+                .filter_map(|item| match item {
+                    MenuItem::Standard(s) => Some(s.label),
+                    _ => None,
+                })
+                .collect()
+        };
 
-        let menu = tray.menu();
-        let mut checked = 0;
-        for item in menu {
-            if let MenuItem::Standard(std_item) = item
-                && (std_item.label == "Extend (+5 minutes)"
-                    || std_item.label == "Extend (+15 minutes)")
-            {
-                assert!(
-                    !std_item.enabled,
-                    "time extension '{}' should be disabled in forever mode",
-                    std_item.label
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 2);
+        let mut unlimited = RootRunnerTray::new(PathBuf::from("/tmp/arr-test.sock"));
+        unlimited.available = true;
+        unlimited.armed = true;
+        unlimited.forever = true;
+        let unlimited_labels = collect_labels(&unlimited);
+        assert!(
+            !unlimited_labels.iter().any(|l| l.starts_with("Extend")),
+            "unlimited session should not expose extend items: {unlimited_labels:?}"
+        );
+
+        let mut timed = RootRunnerTray::new(PathBuf::from("/tmp/arr-test.sock"));
+        timed.available = true;
+        timed.armed = true;
+        timed.remaining_seconds = Some(300);
+        let timed_ext: Vec<String> = collect_labels(&timed)
+            .into_iter()
+            .filter(|l| l.starts_with("Extend"))
+            .collect();
+        assert!(timed_ext.iter().any(|l| l == "Extend (+5 minutes)"));
+        assert!(!timed_ext.iter().any(|l| l.contains("commands")));
+
+        let mut quota = RootRunnerTray::new(PathBuf::from("/tmp/arr-test.sock"));
+        quota.available = true;
+        quota.armed = true;
+        quota.quota_remaining = Some(5);
+        let quota_ext: Vec<String> = collect_labels(&quota)
+            .into_iter()
+            .filter(|l| l.starts_with("Extend"))
+            .collect();
+        assert!(quota_ext.iter().any(|l| l == "Extend (+5 commands)"));
+        assert!(!quota_ext.iter().any(|l| l.contains("minutes")));
     }
 }

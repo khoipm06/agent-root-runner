@@ -75,8 +75,8 @@ pub(super) fn status_inner(g: &Inner) -> Value {
     // commands_executed and the callers that rely on it. Only the time
     // fields above are nulled when disarmed.
     let duration = timed.and_then(|s| s.duration);
-    let forever = g.armed && s.is_some_and(|s| s.duration.is_none());
-    let rem = if !g.armed || forever {
+    let forever = g.armed && s.is_some_and(|s| s.duration.is_none() && s.quota.is_none());
+    let rem = if !g.armed {
         None
     } else {
         s.and_then(|s| {
