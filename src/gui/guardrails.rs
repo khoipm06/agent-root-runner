@@ -1,11 +1,11 @@
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Vec2,
+    self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
 };
 
 use super::theme::{
     BORDER_STRONG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_WARN,
-    SURFACE_PANEL, TYPE_BODY, TYPE_HEADING, TYPE_META, danger_button, primary_button,
-    secondary_button, section_frame, section_heading, status_dot_label,
+    SURFACE_PANEL, TYPE_BODY, TYPE_HEADING, TYPE_META, compact_secondary_button, danger_button,
+    primary_button, secondary_button, section_frame, section_heading, status_dot_label,
 };
 use super::{ControlCenterApp, DaemonSnapshot, PendingRiskyAction};
 use crate::guardrails::{CategoryInfo, GUARDRAIL_CATEGORIES};
@@ -96,7 +96,7 @@ impl ControlCenterApp {
                 );
                 ui.checkbox(&mut self.guardrail_bypassed_only, "Bypassed only");
                 if (!self.guardrail_search.is_empty() || self.guardrail_bypassed_only)
-                    && ui.small_button("Reset filter").clicked()
+                    && compact_secondary_button(ui, "Reset filter", true)
                 {
                     self.guardrail_search.clear();
                     self.guardrail_bypassed_only = false;
@@ -332,15 +332,11 @@ impl ControlCenterApp {
                 );
 
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, "Cancel", true) {
-                        self.pending_risky = None;
-                        self.risk_acknowledged_checkbox = false;
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let confirm_btn = if danger_mode {
-                        danger_button("Confirm & Apply").min_size(Vec2::new(148.0, 30.0))
+                        danger_button("Confirm & Apply")
                     } else {
-                        primary_button("Confirm & Apply").min_size(Vec2::new(148.0, 30.0))
+                        primary_button("Confirm & Apply")
                     };
                     let can_confirm =
                         self.risk_acknowledged_checkbox && !self.is_privileged_busy();
@@ -348,6 +344,10 @@ impl ControlCenterApp {
                         self.pending_risky = None;
                         self.risk_acknowledged_checkbox = false;
                         self.execute_confirmed_risky_action(action);
+                    }
+                    if secondary_button(ui, "Cancel", true) {
+                        self.pending_risky = None;
+                        self.risk_acknowledged_checkbox = false;
                     }
                 });
             });

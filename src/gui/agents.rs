@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use super::StatusNotice;
 use super::theme::{
-    INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK, TYPE_META, primary_button,
-    secondary_button, section_frame, section_heading, status_dot_label,
+    INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK, TYPE_META,
+    compact_primary_button, compact_secondary_button, section_frame, section_heading,
+    status_dot_label,
 };
 use crate::installer::{BIN_PATH, resolve_executable_path};
 
@@ -290,7 +291,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
         ui.horizontal_wrapped(|ui| {
             section_heading(ui, "AI Agent & MCP Hub", None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, "Copy mcpServers JSON", true) {
+                if compact_secondary_button(ui, "Copy mcpServers JSON", true) {
                     ui.ctx().copy_text(mcp_json_config_snippet());
                     if let Ok(mut f) = state.feedback.lock() {
                         *f = Some(StatusNotice::new(
@@ -299,7 +300,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                         ));
                     }
                 }
-                if secondary_button(ui, "Verify MCP Handshake", !is_busy) {
+                if compact_secondary_button(ui, "Verify MCP Handshake", !is_busy) {
                     let busy = Arc::clone(&state.busy);
                     let fb = Arc::clone(&state.feedback);
                     let sock = socket.to_path_buf();
@@ -326,7 +327,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                         ctx.request_repaint();
                     });
                 }
-                if secondary_button(ui, "Rescan", !is_busy) {
+                if compact_secondary_button(ui, "Rescan", !is_busy) {
                     state.detected = scan_installed_agents();
                 }
             });
@@ -372,7 +373,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Copy CLI").clicked() {
+                    if compact_secondary_button(ui, "Copy CLI", true) {
                         ui.ctx().copy_text(agent.cli_command.clone());
                         if let Ok(mut f) = state.feedback.lock() {
                             *f = Some(StatusNotice::new(
@@ -383,7 +384,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                     }
                     if let Some(bin) = &agent.binary_path
                         && ui
-                            .add_enabled(!is_busy, primary_button("Register MCP"))
+                            .add_enabled(!is_busy, compact_primary_button("Register MCP"))
                             .clicked()
                     {
                         spawn_agent_register(

@@ -40,6 +40,10 @@ pub const TYPE_BODY: f32 = 13.0;
 pub const TYPE_MONO: f32 = 12.0;
 pub const TYPE_META: f32 = 11.5;
 
+// Standardized interactive control heights
+pub const CONTROL_HEIGHT: f32 = 28.0;
+pub const CONTROL_HEIGHT_COMPACT: f32 = 24.0;
+
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let sans_candidates = [
@@ -86,7 +90,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
 pub fn configure_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.button_padding = Vec2::new(12.0, 5.0);
+    style.spacing.interact_size.y = CONTROL_HEIGHT;
     style.spacing.window_margin = Margin::same(16);
 
     style.text_styles.insert(
@@ -208,35 +213,72 @@ pub fn status_dot_label(ui: &mut egui::Ui, dot_color: Color32, text: &str, text_
 
 pub fn primary_button(label: &str) -> egui::Button<'static> {
     egui::Button::new(
-        RichText::new(format!("  {label}  "))
+        RichText::new(label)
             .size(TYPE_BODY)
             .strong()
             .color(INK_ON_ACCENT),
     )
     .fill(ACCENT_FILL)
-    .stroke(Stroke::NONE)
+    .stroke(Stroke::new(1.0_f32, ACCENT_FILL))
     .corner_radius(CornerRadius::same(4))
+    .min_size(Vec2::new(0.0, CONTROL_HEIGHT))
 }
 
 pub fn danger_button(label: &str) -> egui::Button<'static> {
     egui::Button::new(
-        RichText::new(format!("  {label}  "))
+        RichText::new(label)
             .size(TYPE_BODY)
             .strong()
             .color(INK_ON_ACCENT),
     )
     .fill(DANGER_FILL)
-    .stroke(Stroke::NONE)
+    .stroke(Stroke::new(1.0_f32, DANGER_FILL))
     .corner_radius(CornerRadius::same(4))
+    .min_size(Vec2::new(0.0, CONTROL_HEIGHT))
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    secondary_button_sized(ui, label, 0.0, enabled)
+}
+
+pub fn secondary_button_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    min_width: f32,
+    enabled: bool,
+) -> bool {
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).size(TYPE_BODY).color(INK_PRIMARY))
             .fill(SURFACE_SUBTLE)
             .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-            .corner_radius(CornerRadius::same(4)),
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(min_width, CONTROL_HEIGHT)),
+    )
+    .clicked()
+}
+
+pub fn compact_primary_button(label: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(label)
+            .size(TYPE_META)
+            .strong()
+            .color(INK_ON_ACCENT),
+    )
+    .fill(ACCENT_FILL)
+    .stroke(Stroke::new(1.0_f32, ACCENT_FILL))
+    .corner_radius(CornerRadius::same(4))
+    .min_size(Vec2::new(0.0, CONTROL_HEIGHT_COMPACT))
+}
+
+pub fn compact_secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(TYPE_META).color(INK_PRIMARY))
+            .fill(SURFACE_SUBTLE)
+            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(0.0, CONTROL_HEIGHT_COMPACT)),
     )
     .clicked()
 }

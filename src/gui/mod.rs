@@ -26,8 +26,8 @@ use system::SystemTabState;
 use theme::{
     ACCENT, BORDER_HAIRLINE, INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK,
     STATUS_WARN, SURFACE_BG, SURFACE_HOVER, SURFACE_PANEL, TYPE_BODY, TYPE_META, TYPE_TITLE,
-    configure_fonts, configure_theme, danger_button, format_seconds, secondary_button,
-    status_dot_label,
+    compact_secondary_button, configure_fonts, configure_theme, danger_button, format_seconds,
+    secondary_button, status_dot_label,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -418,10 +418,7 @@ impl ControlCenterApp {
             if snap.armed {
                 let is_busy = self.is_privileged_busy();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_sized([122.0, 28.0], danger_button("Disarm (Ctrl+D)"))
-                        .clicked()
-                    {
+                    if ui.add(danger_button("Disarm (Ctrl+D)")).clicked() {
                         self.disarm_immediately();
                     }
 
@@ -610,7 +607,7 @@ impl ControlCenterApp {
                     .size(TYPE_META)
                     .color(INK_SECONDARY),
                 );
-                if secondary_button(ui, "Cancel", true) {
+                if compact_secondary_button(ui, "Cancel", true) {
                     self.auth.cancel();
                 }
             } else if let Some((text, is_err, remaining)) = active_notice {

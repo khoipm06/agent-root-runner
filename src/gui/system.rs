@@ -13,8 +13,8 @@ use super::agents::{AgentsHubState, render_agents_hub_card};
 use super::runtime::{AUTH_TIMEOUT, build_systemctl_command, run_root_cli};
 use super::theme::{
     BORDER_STRONG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_OK, STATUS_WARN, SURFACE_PANEL,
-    TYPE_HEADING, TYPE_META, danger_button, primary_button, secondary_button, section_frame,
-    section_heading, status_dot_label,
+    TYPE_HEADING, TYPE_META, compact_secondary_button, danger_button, primary_button,
+    secondary_button, secondary_button_sized, section_frame, section_heading, status_dot_label,
 };
 use super::{ControlCenterApp, DaemonSnapshot};
 use crate::installer::{
@@ -224,7 +224,7 @@ impl ControlCenterApp {
             ui.horizontal(|ui| {
                 section_heading(ui, "System Diagnostics", None);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, "Refresh", true) {
+                    if compact_secondary_button(ui, "Refresh", true) {
                         self.refresh_system_diagnostics(ui.ctx().clone());
                     }
                 });
@@ -395,17 +395,19 @@ impl ControlCenterApp {
                         .size(TYPE_META)
                         .color(INK_SECONDARY),
                 );
-                if secondary_button(
+                if secondary_button_sized(
                     ui,
                     "Start",
+                    76.0,
                     !is_busy && diag.service_unit_exists && !is_active,
                 ) {
                     self.run_systemctl_verb("start", ui.ctx().clone());
                 }
-                if secondary_button(ui, "Restart", !is_busy && diag.service_unit_exists) {
+                if secondary_button_sized(ui, "Restart", 76.0, !is_busy && diag.service_unit_exists)
+                {
                     self.run_systemctl_verb("restart", ui.ctx().clone());
                 }
-                if secondary_button(ui, "Stop", !is_busy && is_active) {
+                if secondary_button_sized(ui, "Stop", 76.0, !is_busy && is_active) {
                     self.run_systemctl_verb("stop", ui.ctx().clone());
                 }
                 let (boot_label, boot_verb) = if is_enabled {
@@ -413,7 +415,12 @@ impl ControlCenterApp {
                 } else {
                     ("Enable at boot", "enable")
                 };
-                if secondary_button(ui, boot_label, !is_busy && diag.service_unit_exists) {
+                if secondary_button_sized(
+                    ui,
+                    boot_label,
+                    118.0,
+                    !is_busy && diag.service_unit_exists,
+                ) {
                     self.run_systemctl_verb(boot_verb, ui.ctx().clone());
                 }
             });
@@ -535,12 +542,12 @@ impl ControlCenterApp {
                     "Also delete audit logs under /var/log/agent-root-runner (--purge)",
                 );
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, "Cancel", true) {
-                        cancel = true;
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(danger_button("Uninstall")).clicked() {
                         confirm = true;
+                    }
+                    if secondary_button(ui, "Cancel", true) {
+                        cancel = true;
                     }
                 });
             });

@@ -2,7 +2,7 @@ use eframe::egui::{self, RichText, ScrollArea};
 
 use super::theme::{
     INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_WARN, TYPE_META, danger_button,
-    format_seconds, primary_button, secondary_button, section_frame, section_heading,
+    format_seconds, primary_button, secondary_button_sized, section_frame, section_heading,
 };
 use super::{ActiveTab, ArmLimitMode, ControlCenterApp, DaemonSnapshot};
 
@@ -50,7 +50,7 @@ impl ControlCenterApp {
                     ("30 min", 1800),
                     ("1 hour", 3600),
                 ] {
-                    if secondary_button(ui, label, can_arm) {
+                    if secondary_button_sized(ui, label, 84.0, can_arm) {
                         self.request_arm(vec!["--duration".into(), secs.to_string()]);
                     }
                 }
@@ -65,7 +65,7 @@ impl ControlCenterApp {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 for (label, q) in [("5 commands", 5u64), ("10 commands", 10), ("25 commands", 25)] {
-                    if secondary_button(ui, label, can_arm) {
+                    if secondary_button_sized(ui, label, 108.0, can_arm) {
                         self.request_arm(vec!["--quota".into(), q.to_string()]);
                     }
                 }
@@ -79,7 +79,7 @@ impl ControlCenterApp {
             );
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                if secondary_button(ui, "Unlimited (Forever)", can_arm) {
+                if secondary_button_sized(ui, "Unlimited (Forever)", 168.0, can_arm) {
                     self.request_arm(vec!["--forever".into()]);
                 }
             });
@@ -301,7 +301,7 @@ impl ControlCenterApp {
 
                 ui.horizontal_wrapped(|ui| {
                     for (label, secs) in [("+5 min", 300u64), ("+15 min", 900), ("+30 min", 1800)] {
-                        if secondary_button(ui, label, can_extend) {
+                        if secondary_button_sized(ui, label, 84.0, can_extend) {
                             self.extend_session(Some(secs), None);
                         }
                     }
@@ -336,7 +336,7 @@ impl ControlCenterApp {
 
                 ui.horizontal_wrapped(|ui| {
                     for (label, q) in [("+5 commands", 5u64), ("+10 commands", 10), ("+25 commands", 25)] {
-                        if secondary_button(ui, label, can_extend) {
+                        if secondary_button_sized(ui, label, 108.0, can_extend) {
                             self.extend_session(None, Some(q));
                         }
                     }
