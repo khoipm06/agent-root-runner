@@ -116,16 +116,83 @@ fn pkexec_command_disables_internal_textual_agent() {
 #[test]
 fn privileged_auth_handle_cancels_running_child_promptly() {
     let auth = PrivilegedAuthHandle::default();
+    auth.reset();
     let canceller = auth.clone();
+    let started = Instant::now();
     let worker = std::thread::spawn(move || {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.args(["-c", "sleep 30"]);
         auth.run_command(cmd, Duration::from_secs(10), "sleep failed")
     });
-    std::thread::sleep(Duration::from_millis(80));
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while !canceller.has_active_child() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "run_command did not register active child within timeout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     canceller.cancel();
     let err = worker.join().unwrap().unwrap_err();
     assert_eq!(err, "Authorization cancelled.");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "cancellation took too long: {:?}",
+        started.elapsed()
+    );
+
+    // Pre-cancelled handle must refuse to spawn until reset() is called.
+    let pre_cancelled = canceller.run_command(
+        std::process::Command::new("/bin/true"),
+        Duration::from_secs(2),
+        "should not run",
+    );
+    assert_eq!(pre_cancelled.unwrap_err(), "Authorization cancelled.");
+}
+
+#[test]
+fn partial_bypass_modal_discloses_non_ast_effects_from_policy_predicates() {
+    use crate::guardrails::GuardrailPolicy;
+
+    let mut resource_only = GuardrailPolicy::default();
+    resource_only.disabled_categories.insert("resource".into());
+    let res_warns = guardrails::policy_non_ast_warnings(&resource_only);
+    assert_eq!(res_warns.len(), 1);
+    assert!(res_warns[0].contains("RLIMIT_"));
+
+    let mut evasion_only = GuardrailPolicy::default();
+    evasion_only.disabled_categories.insert("evasion".into());
+    assert!(guardrails::policy_non_ast_warnings(&evasion_only).is_empty());
+
+    let mut env_pair = GuardrailPolicy::default();
+    env_pair.disabled_categories.insert("evasion".into());
+    env_pair.disabled_categories.insert("linker".into());
+    let env_warns = guardrails::policy_non_ast_warnings(&env_pair);
+    assert_eq!(env_warns.len(), 1);
+    assert!(env_warns[0].contains("environment variable blacklist"));
+
+    let mut both = env_pair;
+    both.disabled_categories.insert("resource".into());
+    assert_eq!(guardrails::policy_non_ast_warnings(&both).len(), 2);
+}
+
+#[test]
+fn gui_lock_rejects_symlink_without_truncating_target() {
+    let dir = std::env::temp_dir().join(format!(
+        "arr-gui-symlink-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "keep-me").unwrap();
+    let lock_link = dir.join("gui.lock");
+    std::os::unix::fs::symlink(&victim, &lock_link).unwrap();
+    let focus_path = dir.join("gui.focus");
+
+    assert!(try_acquire_gui_lock_at(&lock_link, &focus_path, None).is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

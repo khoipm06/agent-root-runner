@@ -1,8 +1,10 @@
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct AuditEntry {
     pub seq: usize,
+    pub record_key: String,
     pub raw: String,
     pub parsed: Option<Value>,
     pub time_short: String,
@@ -23,16 +25,25 @@ pub enum Severity {
 }
 
 pub fn parse_entries(lines: Vec<String>) -> Vec<AuditEntry> {
-    lines
+    // Assign record keys in chronological (oldest-first) order so prepending
+    // newer records on reload preserves the identity of every older entry.
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut chronological: Vec<AuditEntry> = lines
         .into_iter()
-        .rev()
-        .enumerate()
-        .map(|(seq, raw)| {
+        .map(|raw| {
+            let occ = seen.entry(raw.clone()).or_insert(0);
+            let key = format!("{raw}#{occ}");
+            *occ += 1;
             let mut entry = parse_single_entry(raw);
-            entry.seq = seq;
+            entry.record_key = key;
             entry
         })
-        .collect()
+        .collect();
+    chronological.reverse();
+    for (seq, entry) in chronological.iter_mut().enumerate() {
+        entry.seq = seq;
+    }
+    chronological
 }
 
 pub fn parse_single_entry(raw: String) -> AuditEntry {
@@ -136,6 +147,7 @@ pub fn parse_single_entry(raw: String) -> AuditEntry {
 
         AuditEntry {
             seq: 0,
+            record_key: raw.clone(),
             raw,
             parsed: Some(val),
             time_short,
@@ -148,6 +160,7 @@ pub fn parse_single_entry(raw: String) -> AuditEntry {
     } else {
         AuditEntry {
             seq: 0,
+            record_key: raw.clone(),
             raw: raw.clone(),
             parsed: None,
             time_short: "-".into(),

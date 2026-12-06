@@ -77,7 +77,7 @@ pub struct LogsTabState {
     pub filter_mode: LogFilterMode,
     pub session_filter: String,
     pub search_query: String,
-    pub selected_seq: Option<usize>,
+    pub selected_key: Option<String>,
     pub export_open: bool,
     pub export_path: String,
     pub export_feedback: Option<StatusNotice>,
@@ -94,7 +94,7 @@ impl Default for LogsTabState {
             filter_mode: LogFilterMode::All,
             session_filter: String::new(),
             search_query: String::new(),
-            selected_seq: None,
+            selected_key: None,
             export_open: false,
             export_path: p.display().to_string(),
             export_feedback: None,
@@ -151,20 +151,23 @@ pub fn compute_category_counts(entries: &[AuditEntry], sess: &str, query: &str) 
     c
 }
 
-pub fn step_selection(filtered: &[&AuditEntry], cur: Option<usize>, delta: isize) -> Option<usize> {
+pub fn step_selection(filtered: &[&AuditEntry], cur: Option<&str>, delta: isize) -> Option<String> {
     if filtered.is_empty() {
         return None;
     }
     let last = (filtered.len() - 1) as isize;
-    let idx = match cur.and_then(|seq| filtered.iter().position(|e| e.seq == seq)) {
+    let idx = match cur.and_then(|key| filtered.iter().position(|e| e.record_key == key)) {
         Some(i) => (i as isize + delta).clamp(0, last) as usize,
         None if delta < 0 => last as usize,
         None => 0,
     };
-    Some(filtered[idx].seq)
+    Some(filtered[idx].record_key.clone())
 }
 
 pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usize, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
     if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(p).map_err(|e| format!("Cannot create directory: {e}"))?;
     }
@@ -175,7 +178,26 @@ pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usi
             out.push('\n');
         }
     }
-    fs::write(dest, out).map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+    let fail = |e: std::io::Error| format!("Failed to write {}: {e}", dest.display());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)
+        .map_err(fail)?;
+    let meta = file.metadata().map_err(fail)?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return Err(format!(
+            "Failed to write {}: destination must be a regular file owned by uid {euid}",
+            dest.display()
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(fail)?;
+    file.set_len(0).map_err(fail)?;
+    file.write_all(out.as_bytes()).map_err(fail)?;
     Ok(entries.len())
 }
 
@@ -221,21 +243,21 @@ impl ControlCenterApp {
             return;
         }
 
-        let pick = |seq: Option<usize>| {
-            seq.and_then(|s| filtered.iter().copied().find(|e| e.seq == s))
+        let pick = |key: Option<&str>| {
+            key.and_then(|k| filtered.iter().copied().find(|e| e.record_key == k))
                 .or_else(|| filtered.first().copied())
         };
-        let mut sel = pick(self.logs.selected_seq);
+        let mut sel = pick(self.logs.selected_key.as_deref());
         if !filtered.is_empty() && !ui.ctx().wants_keyboard_input() {
             let d = ui.input_mut(|i| {
                 isize::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
                     - isize::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
             });
             if d != 0
-                && let Some(next) = step_selection(&filtered, sel.map(|e| e.seq), d)
+                && let Some(next) = step_selection(&filtered, sel.map(|e| e.record_key.as_str()), d)
             {
-                (self.logs.selected_seq, self.logs.scroll_to_selected) = (Some(next), true);
-                sel = pick(self.logs.selected_seq);
+                (self.logs.selected_key, self.logs.scroll_to_selected) = (Some(next), true);
+                sel = pick(self.logs.selected_key.as_deref());
             }
         }
 
@@ -245,8 +267,12 @@ impl ControlCenterApp {
         let (rw, h) = ((tw - gap - lw).max(280.0), avail.y.max(200.0));
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let (n, seq, sz) = (view.entries.len(), sel.map(|e| e.seq), |w| Vec2::new(w, h));
-            ui.allocate_ui_with_layout(sz(lw), lay, |ui| self.list(ui, &filtered, n, seq));
+            let (n, key, sz) = (view.entries.len(), sel.map(|e| e.record_key.clone()), |w| {
+                Vec2::new(w, h)
+            });
+            ui.allocate_ui_with_layout(sz(lw), lay, |ui| {
+                self.list(ui, &filtered, n, key.as_deref())
+            });
             ui.allocate_ui_with_layout(sz(rw), lay, |ui| self.inspector(ui, sel));
         });
     }
@@ -434,7 +460,7 @@ impl ControlCenterApp {
         }
     }
 
-    fn list(&mut self, ui: &mut Ui, f: &[&AuditEntry], n: usize, sel: Option<usize>) {
+    fn list(&mut self, ui: &mut Ui, f: &[&AuditEntry], n: usize, sel: Option<&str>) {
         pane_frame(ui, |ui, _| {
             ui.horizontal(|ui| {
                 let h = RichText::new("Events").size(TYPE_HEADING);
@@ -463,14 +489,14 @@ impl ControlCenterApp {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (idx, entry) in f.iter().enumerate() {
-                    let is_sel = sel == Some(entry.seq);
+                    let is_sel = sel == Some(entry.record_key.as_str());
                     let resp = render_event_row(ui, entry, is_sel, idx < last);
                     if is_sel && self.logs.scroll_to_selected {
                         resp.scroll_to_me(None);
                         self.logs.scroll_to_selected = false;
                     }
                     if resp.clicked() {
-                        self.logs.selected_seq = Some(entry.seq);
+                        self.logs.selected_key = Some(entry.record_key.clone());
                     }
                 }
             });
@@ -558,7 +584,7 @@ impl ControlCenterApp {
             return;
         }
         let msg = "Loading audit logs (administrator authorization)...";
-        if fb.lock().is_ok_and(|mut g| !g.try_begin_privileged(msg)) {
+        if !self.begin_privileged(msg) {
             return;
         }
         if let Ok(mut g) = data.lock() {
@@ -572,6 +598,7 @@ impl ControlCenterApp {
             let args = ["log", "--json", "--limit", &lim].map(String::from);
             let res = match query_logs_rpc(&socket, limit, Duration::from_secs(8)) {
                 Ok(Some(l)) => Ok(l),
+                Ok(None) if auth.is_cancelled() => Err("Authorization cancelled.".to_string()),
                 Ok(None) => run_root_cli(&auth, &socket, &args).map(|o| {
                     o.lines()
                         .map(str::trim)
@@ -746,11 +773,24 @@ fn render_detail_body(ui: &mut Ui, entry: &AuditEntry, max_h: f32) {
                 }
                 let raw_cats = val["disabled_categories"].as_array().into_iter().flatten();
                 let cats: Vec<_> = raw_cats.filter_map(Value::as_str).collect();
+                let has_explicit_policy =
+                    val.get("danger_mode").is_some() || val.get("disabled_categories").is_some();
                 if val["danger_mode"].as_bool() == Some(true) {
                     let msg = "Dangerous Mode (all guardrails skipped)";
                     kv(ui, "Guardrail policy", msg, false, STATUS_DANGER);
                 } else if !cats.is_empty() {
                     kv(ui, "Bypassed", &cats.join(", "), true, STATUS_WARN);
+                } else if entry.event_type == "ARM"
+                    && val["reason"].as_str() == Some("QUOTA_REFUND")
+                    && !has_explicit_policy
+                {
+                    kv(
+                        ui,
+                        "Guardrail policy",
+                        "Policy unspecified",
+                        false,
+                        INK_MUTED,
+                    );
                 } else if matches!(entry.event_type.as_str(), "ARM" | "GUARDRAILS_UPDATED") {
                     kv(ui, "Guardrail policy", "Full Protection", false, STATUS_OK);
                 }
@@ -867,6 +907,15 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("arr-log-{}.jsonl", uuid::Uuid::new_v4()));
         assert_eq!(export_filtered_jsonl(&[&e[2], &e[1]], &tmp).unwrap(), 2);
         assert_eq!(std::fs::read_to_string(&tmp).unwrap().lines().count(), 2);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&tmp)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "audit export must be owner-only (0600)");
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -874,15 +923,29 @@ mod tests {
     fn step_selection_navigates_clamps_and_handles_edges() {
         let entries = sample_entries();
         let f: Vec<&AuditEntry> = entries.iter().collect();
-        let (a, b, z) = (f[0].seq, f[1].seq, f[f.len() - 1].seq);
+        let (a, b, z) = (
+            f[0].record_key.as_str(),
+            f[1].record_key.as_str(),
+            f[f.len() - 1].record_key.as_str(),
+        );
         assert_eq!(step_selection(&[], None, 1), None);
-        assert_eq!(step_selection(&f, None, 1), Some(a));
-        assert_eq!(step_selection(&f, None, -1), Some(z));
-        assert_eq!(step_selection(&f, Some(a), -1), Some(a));
-        assert_eq!(step_selection(&f, Some(a), 1), Some(b));
-        assert_eq!(step_selection(&f, Some(f[2].seq), -1), Some(b));
-        assert_eq!(step_selection(&f, Some(z), 1), Some(z));
-        assert_eq!(step_selection(&f, Some(999), 1), Some(a));
+        assert_eq!(step_selection(&f, None, 1).as_deref(), Some(a));
+        assert_eq!(step_selection(&f, None, -1).as_deref(), Some(z));
+        assert_eq!(step_selection(&f, Some(a), -1).as_deref(), Some(a));
+        assert_eq!(step_selection(&f, Some(a), 1).as_deref(), Some(b));
+        assert_eq!(
+            step_selection(&f, Some(f[2].record_key.as_str()), -1).as_deref(),
+            Some(b)
+        );
+        assert_eq!(step_selection(&f, Some(z), 1).as_deref(), Some(z));
+        assert_eq!(step_selection(&f, Some("missing#0"), 1).as_deref(), Some(a));
+
+        // Prepending a newer record on reload keeps older record keys stable.
+        let mut raw_lines: Vec<String> = entries.iter().rev().map(|e| e.raw.clone()).collect();
+        raw_lines.push(r#"{"timestamp":"2026-12-01T10:06:00Z","event_type":"DISARM","session_id":"sess-beta","uid":0,"pid":1}"#.into());
+        let reloaded = parse_entries(raw_lines);
+        assert_eq!(reloaded[1].record_key, entries[0].record_key);
+        assert_eq!(reloaded[2].record_key, entries[1].record_key);
     }
 
     #[test]

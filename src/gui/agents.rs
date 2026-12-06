@@ -146,7 +146,7 @@ pub fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> 
     None
 }
 
-pub fn agent_registration_args(spec: AgentSpec) -> Vec<String> {
+pub fn agent_registration_args(spec: AgentSpec, socket: &Path) -> Vec<String> {
     let mut args = vec!["mcp".into(), "add".into()];
     for flag in spec.scope_flags {
         args.push((*flag).into());
@@ -156,23 +156,33 @@ pub fn agent_registration_args(spec: AgentSpec) -> Vec<String> {
         args.push("--".into());
     }
     args.push(BIN_PATH.into());
+    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
+        args.push("--socket".into());
+        args.push(socket.to_string_lossy().into_owned());
+    }
     args.push("mcp".into());
     args
 }
 
-pub fn mcp_json_config_snippet() -> String {
+pub fn mcp_json_config_snippet(socket: &Path) -> String {
+    let mut mcp_args: Vec<String> = Vec::new();
+    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
+        mcp_args.push("--socket".into());
+        mcp_args.push(socket.to_string_lossy().into_owned());
+    }
+    mcp_args.push("mcp".into());
     serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
             "agent-root-runner": {
                 "command": BIN_PATH,
-                "args": ["mcp"]
+                "args": mcp_args
             }
         }
     }))
     .unwrap_or_default()
 }
 
-pub fn scan_installed_agents() -> Vec<DetectedAgent> {
+pub fn scan_installed_agents(socket: &Path) -> Vec<DetectedAgent> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path_env = std::env::var("PATH").ok();
     let dirs = candidate_search_dirs(home.as_deref(), path_env.as_deref());
@@ -181,7 +191,7 @@ pub fn scan_installed_agents() -> Vec<DetectedAgent> {
         .iter()
         .map(|&spec| {
             let binary_path = find_executable_in_dirs(spec.id, &dirs);
-            let args = agent_registration_args(spec);
+            let args = agent_registration_args(spec, socket);
             let cli_command = format!("{} {}", spec.id, args.join(" "));
             DetectedAgent {
                 spec,
@@ -193,7 +203,24 @@ pub fn scan_installed_agents() -> Vec<DetectedAgent> {
         .collect()
 }
 
+const MCP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn kill_child_group(child: &mut std::process::Child) {
+    let pgid = child.id() as libc::pid_t;
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+
     let mut cmd = Command::new(exe);
     if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
         cmd.arg("--socket").arg(socket);
@@ -202,55 +229,161 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn '{}' mcp: {e}", exe.display()))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let requests = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arr-gui-probe","version":"1.0"}}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-            "\n"
-        );
-        stdin
-            .write_all(requests.as_bytes())
-            .map_err(|e| format!("Failed writing MCP request stream: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open MCP stdin pipe".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to open MCP stdout pipe".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to open MCP stderr pipe".to_string())?;
+
+    let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut buf = String::new();
+            match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line_tx.send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = line_tx.send(Err(e.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut pipe = stderr;
+        let _ = pipe.read_to_end(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + MCP_PROBE_TIMEOUT;
+    let init_req = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arr-gui-probe","version":"1.0"}}}"#,
+        "\n"
+    );
+    if let Err(e) = stdin
+        .write_all(init_req.as_bytes())
+        .and_then(|()| stdin.flush())
+    {
+        kill_child_group(&mut child);
+        return Err(format!("Failed writing MCP initialize request: {e}"));
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed reading MCP stdio output: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("MCP server exited non-zero: {stderr}"));
+    let init_line = match recv_non_empty_line(&line_rx, deadline) {
+        Ok(line) => line,
+        Err(msg) => {
+            kill_child_group(&mut child);
+            return Err(msg);
+        }
+    };
+    let init_val: Value = match serde_json::from_str(&init_line) {
+        Ok(v) => v,
+        Err(e) => {
+            kill_child_group(&mut child);
+            return Err(format!("Invalid JSON on MCP initialize response: {e}"));
+        }
+    };
+    let protocol_ok = init_val["result"]["protocolVersion"]
+        .as_str()
+        .is_some_and(|v| ["2024-11-05", "2025-03-26", "2025-06-18"].contains(&v));
+    let server_name_ok =
+        init_val["result"]["serverInfo"]["name"].as_str() == Some("agent-root-runner");
+    let server_ver = init_val["result"]["serverInfo"]["version"]
+        .as_str()
+        .map(str::to_string);
+    if init_val["id"].as_i64() != Some(1) || !protocol_ok || !server_name_ok || server_ver.is_none()
+    {
+        kill_child_group(&mut child);
+        return Err("MCP initialize response missing valid protocolVersion or serverInfo.".into());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut server_ver = None;
-    let mut found_tool = false;
+    let followup = concat!(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        "\n"
+    );
+    if let Err(e) = stdin
+        .write_all(followup.as_bytes())
+        .and_then(|()| stdin.flush())
+    {
+        kill_child_group(&mut child);
+        return Err(format!("Failed writing MCP tools/list request: {e}"));
+    }
+    drop(stdin);
 
-    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-        let v: Value =
-            serde_json::from_str(line).map_err(|e| format!("Invalid JSON on MCP stdout: {e}"))?;
-        if v["id"].as_i64() == Some(1)
-            && v["result"]["serverInfo"]["name"].as_str() == Some("agent-root-runner")
-        {
-            server_ver = v["result"]["serverInfo"]["version"]
-                .as_str()
-                .map(str::to_string);
+    let tools_line = match recv_non_empty_line(&line_rx, deadline) {
+        Ok(line) => line,
+        Err(msg) => {
+            kill_child_group(&mut child);
+            return Err(msg);
         }
-        if v["id"].as_i64() == Some(2)
-            && let Some(tools) = v["result"]["tools"].as_array()
-        {
-            found_tool = tools
-                .iter()
-                .any(|t| t["name"].as_str() == Some("run_privileged_command"));
+    };
+    let tools_val: Value = match serde_json::from_str(&tools_line) {
+        Ok(v) => v,
+        Err(e) => {
+            kill_child_group(&mut child);
+            return Err(format!("Invalid JSON on MCP tools/list response: {e}"));
         }
+    };
+    let found_tool = tools_val["id"].as_i64() == Some(2)
+        && tools_val["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|t| t["name"].as_str() == Some("run_privileged_command"))
+            });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_child_group(&mut child);
+                return Err("MCP handshake timed out waiting for process exit.".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(e) => {
+                kill_child_group(&mut child);
+                return Err(format!("Failed waiting for MCP server: {e}"));
+            }
+        }
+    };
+
+    if !status.success() {
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+        let stderr_bytes = err_rx.recv_timeout(rem).unwrap_or_default();
+        let stderr_txt = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(format!("MCP server exited non-zero: {stderr_txt}"));
     }
 
     match (server_ver, found_tool) {
@@ -263,10 +396,36 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
     }
 }
 
+fn recv_non_empty_line(
+    rx: &std::sync::mpsc::Receiver<Result<String, String>>,
+    deadline: Instant,
+) -> Result<String, String> {
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("MCP handshake timed out waiting for server response.".into());
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Ok(line)) => {
+                if !line.trim().is_empty() {
+                    return Ok(line);
+                }
+            }
+            Ok(Err(e)) => return Err(format!("Failed reading MCP stdout: {e}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("MCP handshake timed out waiting for server response.".into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("MCP server closed stdout before completing handshake.".into());
+            }
+        }
+    }
+}
+
 pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, socket: &Path) {
     if !state.initialized {
         state.initialized = true;
-        state.detected = scan_installed_agents();
+        state.detected = scan_installed_agents(socket);
     }
 
     let is_busy = state.busy.lock().map(|b| *b).unwrap_or(false);
@@ -292,7 +451,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
             section_heading(ui, "AI Agent & MCP Hub", None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if compact_secondary_button(ui, "Copy mcpServers JSON", true) {
-                    ui.ctx().copy_text(mcp_json_config_snippet());
+                    ui.ctx().copy_text(mcp_json_config_snippet(socket));
                     if let Ok(mut f) = state.feedback.lock() {
                         *f = Some(StatusNotice::new(
                             "Copied mcpServers JSON snippet to clipboard.",
@@ -328,7 +487,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                     });
                 }
                 if compact_secondary_button(ui, "Rescan", !is_busy) {
-                    state.detected = scan_installed_agents();
+                    state.detected = scan_installed_agents(socket);
                 }
             });
         });
@@ -425,28 +584,43 @@ fn spawn_agent_register(
         let augmented_path =
             build_augmented_tool_path(home.as_deref(), path_env.as_deref(), Some(&bin));
 
+        use std::os::unix::process::CommandExt;
+        use std::sync::mpsc;
+
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .env("PATH", augmented_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         let outcome: Result<String, String> = match cmd.spawn() {
             Ok(mut child) => {
-                let out_h = child.stdout.take().map(|mut p| {
+                let out_rx = child.stdout.take().map(|mut p| {
+                    let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
                         let mut b = Vec::new();
                         let _ = p.read_to_end(&mut b);
-                        b
-                    })
+                        let _ = tx.send(b);
+                    });
+                    rx
                 });
-                let err_h = child.stderr.take().map(|mut p| {
+                let err_rx = child.stderr.take().map(|mut p| {
+                    let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
                         let mut b = Vec::new();
                         let _ = p.read_to_end(&mut b);
-                        b
-                    })
+                        let _ = tx.send(b);
+                    });
+                    rx
                 });
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let mut timed_out = false;
@@ -455,18 +629,40 @@ fn spawn_agent_register(
                         Ok(Some(st)) => break Ok(st),
                         Ok(None) if Instant::now() >= deadline => {
                             timed_out = true;
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_child_group(&mut child);
                             break Err(format!("{display_name} registration timed out after 15s."));
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                         Err(e) => {
+                            kill_child_group(&mut child);
                             break Err(format!("Failed waiting for {}: {e}", bin.display()));
                         }
                     }
                 };
-                let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-                let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                if !timed_out {
+                    // Clean up any leftover descendants in the registration process group
+                    // so they cannot hold stdout/stderr pipes open past completion.
+                    let pgid = child.id() as libc::pid_t;
+                    if pgid > 0 {
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+                let drain_deadline = if timed_out {
+                    Instant::now() + Duration::from_millis(150)
+                } else {
+                    deadline.min(Instant::now() + Duration::from_secs(1))
+                };
+                let recv_bounded = |rx: Option<mpsc::Receiver<Vec<u8>>>| {
+                    rx.and_then(|r| {
+                        let rem = drain_deadline.saturating_duration_since(Instant::now());
+                        r.recv_timeout(rem).ok()
+                    })
+                    .unwrap_or_default()
+                };
+                let stdout = recv_bounded(out_rx);
+                let stderr = recv_bounded(err_rx);
                 if timed_out {
                     Err(format!("{display_name} registration timed out after 15s."))
                 } else {
@@ -532,14 +728,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arr-mcp-probe-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("mock-arr-mcp.sh");
+        // Strictly verify request order: initialize -> notifications/initialized -> tools/list.
         std::fs::write(
             &script,
             concat!(
                 "#!/bin/sh\n",
-                "cat >/dev/null\n",
-                r#"echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
+                "read -r line1 || exit 1\n",
+                "case \"$line1\" in *'\"method\":\"initialize\"'*) ;; *) exit 2 ;; esac\n",
+                r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
                 "\n",
-                r#"echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
+                "read -r line2 || exit 3\n",
+                "case \"$line2\" in *'\"method\":\"notifications/initialized\"'*) ;; *) exit 4 ;; esac\n",
+                "read -r line3 || exit 5\n",
+                "case \"$line3\" in *'\"method\":\"tools/list\"'*) ;; *) exit 6 ;; esac\n",
+                r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
                 "\n"
             ),
         )
@@ -549,14 +751,32 @@ mod tests {
         let msg = verify_mcp_handshake_with_exe(&script, Path::new("/tmp/unused.sock")).unwrap();
         assert!(msg.contains("v1.2.1"));
         assert!(msg.contains("run_privileged_command"));
+
+        // Missing protocolVersion must be rejected before tools/list is sent.
+        let bad = dir.join("mock-arr-mcp-bad.sh");
+        std::fs::write(
+            &bad,
+            concat!(
+                "#!/bin/sh\n",
+                "read -r _line1 || exit 1\n",
+                r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_mcp_handshake_with_exe(&bad, Path::new("/tmp/unused.sock")).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn registration_args_target_user_global_configs_independent_of_cwd() {
+    fn registration_args_target_user_global_configs_and_include_custom_socket() {
+        let default_sock = Path::new(crate::rpc::DEFAULT_SOCKET);
+        let custom_sock = Path::new("/tmp/custom-arr.sock");
         let opencode = KNOWN_AGENTS.iter().find(|a| a.id == "opencode").unwrap();
         assert_eq!(
-            agent_registration_args(*opencode),
+            agent_registration_args(*opencode, default_sock),
             vec![
                 "mcp",
                 "add",
@@ -567,9 +787,23 @@ mod tests {
                 "mcp"
             ]
         );
+        assert_eq!(
+            agent_registration_args(*opencode, custom_sock),
+            vec![
+                "mcp",
+                "add",
+                "--global",
+                "agent-root-runner",
+                "--",
+                BIN_PATH,
+                "--socket",
+                "/tmp/custom-arr.sock",
+                "mcp"
+            ]
+        );
         let claude = KNOWN_AGENTS.iter().find(|a| a.id == "claude").unwrap();
         assert_eq!(
-            agent_registration_args(*claude),
+            agent_registration_args(*claude, default_sock),
             vec![
                 "mcp",
                 "add",
@@ -580,6 +814,18 @@ mod tests {
                 BIN_PATH,
                 "mcp"
             ]
+        );
+        let default_json: Value =
+            serde_json::from_str(&mcp_json_config_snippet(default_sock)).unwrap();
+        assert_eq!(
+            default_json["mcpServers"]["agent-root-runner"]["args"],
+            serde_json::json!(["mcp"])
+        );
+        let custom_json: Value =
+            serde_json::from_str(&mcp_json_config_snippet(custom_sock)).unwrap();
+        assert_eq!(
+            custom_json["mcpServers"]["agent-root-runner"]["args"],
+            serde_json::json!(["--socket", "/tmp/custom-arr.sock", "mcp"])
         );
     }
 

@@ -274,7 +274,7 @@ fn run() -> Result<i32, String> {
         Commands::Guardrails { action } => {
             cli_guardrails::guardrails_cli(cli.socket.as_deref(), action)
         }
-        Commands::Gui { tab } => gui::run_gui(&resolve_socket(cli.socket.as_deref()), tab),
+        Commands::Gui { tab } => gui::run_gui(cli.socket.as_deref(), tab),
         Commands::Install { completions } => installer::install(completions),
         Commands::Uninstall { purge } => installer::uninstall(purge),
         Commands::Completion { shell } => {

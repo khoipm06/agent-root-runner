@@ -86,6 +86,7 @@ pub fn rpc(
 /// closes the socket.
 pub struct RpcClient {
     socket: PathBuf,
+    discover_default: bool,
     stream: Option<UnixStream>,
     next_id: u64,
 }
@@ -94,9 +95,29 @@ impl RpcClient {
     pub fn new(socket: PathBuf) -> Self {
         Self {
             socket,
+            discover_default: false,
             stream: None,
             next_id: 1,
         }
+    }
+
+    /// Create a client that pins explicit overrides (`--socket` or
+    /// `AGENT_ROOT_RUNNER_SOCKET`), or re-discovers the default daemon socket on
+    /// reconnect when running unprivileged without an override.
+    pub fn from_override(override_path: Option<&Path>) -> Self {
+        let explicit = override_path.is_some()
+            || std::env::var("AGENT_ROOT_RUNNER_SOCKET").is_ok_and(|p| !p.is_empty())
+            || unsafe { libc::geteuid() } == 0;
+        Self {
+            socket: resolve_socket(override_path),
+            discover_default: !explicit,
+            stream: None,
+            next_id: 1,
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
     }
 
     pub fn call(
@@ -127,6 +148,9 @@ impl RpcClient {
     }
 
     fn connect(&mut self) -> Result<(), String> {
+        if self.discover_default {
+            self.socket = resolve_socket(None);
+        }
         let s = UnixStream::connect(&self.socket).map_err(|e| {
             format!(
                 "Cannot connect to daemon at {}. Is it running? ({e})",

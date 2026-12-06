@@ -12,7 +12,11 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
 };
 use serde_json::Map;
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use crate::audit_view::{AuditEntry, Severity, parse_entries};
 use crate::rpc::rpc;
@@ -59,14 +63,17 @@ fn fetch_logs(socket: &Path, limit: usize) -> Result<Vec<AuditEntry>, String> {
 }
 
 fn fetch_protection_tag(socket: &Path) -> Option<(&'static str, Style)> {
-    let resp = rpc(
+    let Ok(resp) = rpc(
         socket,
         "guardrails_status",
         Map::new(),
         Duration::from_secs(2),
-    )
-    .ok()?;
-    let res = resp.get("result")?;
+    ) else {
+        return Some(("Policy unavailable", Style::default().fg(Color::Yellow)));
+    };
+    let Some(res) = resp.get("result") else {
+        return Some(("Policy unavailable", Style::default().fg(Color::Yellow)));
+    };
     if !res["is_armed"].as_bool().unwrap_or(false) {
         return Some(("Disarmed", Style::default().fg(TUI_MUTED)));
     }
@@ -85,6 +92,7 @@ fn fetch_protection_tag(socket: &Path) -> Option<(&'static str, Style)> {
 pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
     let mut entries = fetch_logs(socket, limit)?;
     let mut protection_tag = fetch_protection_tag(socket);
+    let mut last_policy_check = Instant::now();
     let mut status_msg = format!("{} entries (newest first)", entries.len());
 
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
@@ -103,6 +111,10 @@ pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
     }
 
     loop {
+        if last_policy_check.elapsed() >= Duration::from_secs(2) {
+            protection_tag = fetch_protection_tag(socket);
+            last_policy_check = Instant::now();
+        }
         terminal
             .draw(|f| draw_ui(f, &entries, &mut table_state, &status_msg, protection_tag))
             .map_err(|e| format!("Draw error: {e}"))?;
@@ -157,22 +169,25 @@ pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
                         table_state.select(Some(entries.len() - 1));
                     }
                 }
-                KeyCode::Char('r') => match fetch_logs(socket, limit) {
-                    Ok(new_entries) => {
-                        entries = new_entries;
-                        protection_tag = fetch_protection_tag(socket);
-                        status_msg = format!("Refreshed · {} entries", entries.len());
-                        if entries.is_empty() {
-                            table_state.select(None);
-                        } else {
-                            let cur = table_state.selected().unwrap_or(0);
-                            table_state.select(Some(cur.min(entries.len() - 1)));
+                KeyCode::Char('r') => {
+                    protection_tag = fetch_protection_tag(socket);
+                    last_policy_check = Instant::now();
+                    match fetch_logs(socket, limit) {
+                        Ok(new_entries) => {
+                            entries = new_entries;
+                            status_msg = format!("Refreshed · {} entries", entries.len());
+                            if entries.is_empty() {
+                                table_state.select(None);
+                            } else {
+                                let cur = table_state.selected().unwrap_or(0);
+                                table_state.select(Some(cur.min(entries.len() - 1)));
+                            }
+                        }
+                        Err(e) => {
+                            status_msg = format!("Refresh failed: {e}");
                         }
                     }
-                    Err(e) => {
-                        status_msg = format!("Refresh failed: {e}");
-                    }
-                },
+                }
                 _ => {}
             }
         }

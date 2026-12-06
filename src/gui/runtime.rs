@@ -5,13 +5,14 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 use std::time::{Duration, Instant};
 
@@ -29,36 +30,76 @@ impl Drop for GuiInstanceLock {
     }
 }
 
-fn gui_runtime_base_for_uid(uid: u32) -> PathBuf {
+fn dir_is_private_for_uid(path: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_dir()
+            && !m.file_type().is_symlink()
+            && m.uid() == uid
+            && (m.permissions().mode() & 0o077) == 0
+    })
+}
+
+fn ensure_private_fallback_runtime_dir(uid: u32) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
+                return Err(format!(
+                    "Refusing unsafe runtime directory {} (must be a real directory owned by uid {uid})",
+                    dir.display()
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                    format!("Cannot restrict runtime directory {}: {e}", dir.display())
+                })?;
+            }
+            Ok(dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| format!("Cannot create runtime directory {}: {e}", dir.display()))?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Cannot restrict runtime directory {}: {e}", dir.display()))?;
+            if !dir_is_private_for_uid(&dir, uid) {
+                return Err(format!(
+                    "Runtime directory {} failed ownership/mode validation",
+                    dir.display()
+                ));
+            }
+            Ok(dir)
+        }
+        Err(e) => Err(format!(
+            "Cannot inspect runtime directory {}: {e}",
+            dir.display()
+        )),
+    }
+}
+
+fn gui_runtime_base_for_uid(uid: u32) -> Result<PathBuf, String> {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
         let p = PathBuf::from(runtime_dir);
-        if uid == unsafe { libc::getuid() } || fs::metadata(&p).is_ok_and(|m| m.uid() == uid) {
-            return p;
+        if dir_is_private_for_uid(&p, uid) {
+            return Ok(p);
         }
     }
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    if run_user.exists() {
-        run_user
-    } else {
-        std::env::temp_dir()
+    if dir_is_private_for_uid(&run_user, uid) {
+        return Ok(run_user);
     }
+    ensure_private_fallback_runtime_dir(uid)
 }
 
-pub fn gui_lock_and_focus_paths(uid: u32) -> (PathBuf, PathBuf) {
-    let base = gui_runtime_base_for_uid(uid);
-    if base == std::env::temp_dir() {
-        (
-            base.join(format!("agent-root-runner-gui-{uid}.lock")),
-            base.join(format!("agent-root-runner-gui-{uid}.focus")),
-        )
-    } else {
-        (
-            base.join("agent-root-runner-gui.lock"),
-            base.join("agent-root-runner-gui.focus"),
-        )
-    }
+pub fn gui_lock_and_focus_paths(uid: u32) -> Result<(PathBuf, PathBuf), String> {
+    let base = gui_runtime_base_for_uid(uid)?;
+    Ok((
+        base.join("agent-root-runner-gui.lock"),
+        base.join("agent-root-runner-gui.focus"),
+    ))
 }
 
 pub(crate) fn try_acquire_gui_lock_at(
@@ -71,12 +112,25 @@ pub(crate) fn try_acquire_gui_lock_at(
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(lock_path)
         .map_err(|e| format!("Cannot open GUI lock {}: {e}", lock_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect GUI lock {}: {e}", lock_path.display()))?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return Err(format!(
+            "Refusing unsafe GUI lock {} (must be a regular file owned by uid {euid})",
+            lock_path.display()
+        ));
+    }
     let fd = file.as_raw_fd();
     let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         let mut f = file;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         let _ = f.set_len(0);
         let _ = f.seek(SeekFrom::Start(0));
         let _ = writeln!(f, "{}", std::process::id());
@@ -92,10 +146,18 @@ pub(crate) fn try_acquire_gui_lock_at(
         {
             let payload = requested_tab.map(ActiveTab::as_token).unwrap_or("focus");
             let tmp_focus = focus_path.with_extension(format!("focus.tmp.{}", std::process::id()));
-            if fs::write(&tmp_focus, payload).is_ok() && fs::rename(&tmp_focus, focus_path).is_err()
+            if let Ok(mut tf) = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp_focus)
             {
-                let _ = fs::remove_file(&tmp_focus);
-                let _ = fs::write(focus_path, payload);
+                let wrote = tf.write_all(payload.as_bytes()).is_ok();
+                drop(tf);
+                if !wrote || fs::rename(&tmp_focus, focus_path).is_err() {
+                    let _ = fs::remove_file(&tmp_focus);
+                }
             }
             Ok(None)
         } else {
@@ -105,14 +167,14 @@ pub(crate) fn try_acquire_gui_lock_at(
 }
 
 pub(super) fn poll_daemon_loop(
-    socket: PathBuf,
+    socket_override: Option<PathBuf>,
     focus_path: PathBuf,
     snapshot: Arc<Mutex<DaemonSnapshot>>,
     feedback: Arc<Mutex<WorkerFeedback>>,
     stop: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
-    let mut client = RpcClient::new(socket);
+    let mut client = RpcClient::from_override(socket_override.as_deref());
     while !stop.load(Ordering::Relaxed) {
         let mut needs_repaint = false;
 
@@ -146,6 +208,7 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
         Err(e) => {
             return DaemonSnapshot {
                 online: false,
+                socket_path: Some(client.socket_path().to_path_buf()),
                 error: Some(e),
                 ..Default::default()
             };
@@ -154,6 +217,7 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
     if let Some(err) = status_resp.get("error") {
         return DaemonSnapshot {
             online: false,
+            socket_path: Some(client.socket_path().to_path_buf()),
             error: Some(
                 err["message"]
                     .as_str()
@@ -170,17 +234,27 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
         .ok();
 
     let res = &status_resp["result"];
+    let armed = res["is_armed"].as_bool().unwrap_or(false);
+    let session_id = res["session_id"].as_str().map(str::to_string);
     let mut disabled_categories = BTreeSet::new();
     let mut danger_mode = false;
     let mut partial_bypass = false;
+    let mut policy_known = !armed;
+    let mut policy_generation = None;
 
     if let Some(gr) = gr_resp.as_ref().and_then(|v| v.get("result")) {
-        danger_mode = gr["danger_mode"].as_bool().unwrap_or(false);
-        partial_bypass = gr["partial_bypass"].as_bool().unwrap_or(false);
-        if let Some(arr) = gr["disabled_categories"].as_array() {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    disabled_categories.insert(s.to_string());
+        let gr_armed = gr["is_armed"].as_bool().unwrap_or(false);
+        let gr_sid = gr["session_id"].as_str().map(str::to_string);
+        if gr_armed == armed && (!armed || (session_id.is_some() && gr_sid == session_id)) {
+            policy_known = true;
+            policy_generation = gr["generation"].as_u64();
+            danger_mode = armed && gr["danger_mode"].as_bool().unwrap_or(false);
+            partial_bypass = armed && gr["partial_bypass"].as_bool().unwrap_or(false);
+            if armed && let Some(arr) = gr["disabled_categories"].as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        disabled_categories.insert(s.to_string());
+                    }
                 }
             }
         }
@@ -188,6 +262,7 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
 
     DaemonSnapshot {
         online: true,
+        socket_path: Some(client.socket_path().to_path_buf()),
         error: None,
         version: ping_resp
             .as_ref()
@@ -199,9 +274,9 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
             .as_ref()
             .and_then(|p| p["result"]["uptime_sec"].as_f64())
             .unwrap_or(0.0) as u64,
-        armed: res["is_armed"].as_bool().unwrap_or(false),
+        armed,
         forever: res["forever"].as_bool().unwrap_or(false),
-        session_id: res["session_id"].as_str().map(str::to_string),
+        session_id,
         remaining_sec_display: res["remaining_seconds"]
             .as_f64()
             .map(|v| v.max(0.0).ceil() as u64),
@@ -210,6 +285,8 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
         quota_remaining: res["quota_remaining"].as_u64(),
         commands_executed: res["commands_executed"].as_u64().unwrap_or(0),
         lifetime_commands: res["lifetime_commands"].as_u64().unwrap_or(0),
+        policy_known,
+        policy_generation,
         danger_mode,
         partial_bypass,
         disabled_categories,
@@ -265,14 +342,25 @@ pub(crate) struct PrivilegedAuthHandle {
 }
 
 impl PrivilegedAuthHandle {
+    pub(crate) fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_child(&self) -> bool {
+        self.active_pid.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Ok(guard) = self.active_pid.lock()
             && let Some(pid) = *guard
         {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+            signal_helper_process(pid, libc::SIGTERM);
         }
     }
 
@@ -282,7 +370,9 @@ impl PrivilegedAuthHandle {
         timeout: Duration,
         fallback_err: &str,
     ) -> Result<String, String> {
-        self.cancelled.store(false, Ordering::SeqCst);
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err("Authorization cancelled.".to_string());
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -294,20 +384,29 @@ impl PrivilegedAuthHandle {
         if let Ok(mut slot) = self.active_pid.lock() {
             *slot = Some(pid);
         }
+        // Re-check cancellation after registering PID so a Cancel arriving
+        // concurrently with spawn terminates the helper promptly.
+        if self.cancelled.load(Ordering::SeqCst) {
+            signal_helper_process(pid, libc::SIGTERM);
+        }
 
-        let stdout_handle = child.stdout.take().map(|mut pipe| {
+        let out_rx = child.stdout.take().map(|mut pipe| {
+            let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = pipe.read_to_end(&mut buf);
-                buf
-            })
+                let _ = tx.send(buf);
+            });
+            rx
         });
-        let stderr_handle = child.stderr.take().map(|mut pipe| {
+        let err_rx = child.stderr.take().map(|mut pipe| {
+            let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = pipe.read_to_end(&mut buf);
-                buf
-            })
+                let _ = tx.send(buf);
+            });
+            rx
         });
 
         let deadline = Instant::now() + timeout;
@@ -321,20 +420,17 @@ impl PrivilegedAuthHandle {
                     if killed_reason.is_none() {
                         if self.cancelled.load(Ordering::SeqCst) {
                             killed_reason = Some("cancelled");
-                            unsafe {
-                                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                            }
+                            signal_helper_process(pid, libc::SIGTERM);
                             kill_sent_at = Some(Instant::now());
                         } else if Instant::now() >= deadline {
                             killed_reason = Some("timeout");
-                            unsafe {
-                                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                            }
+                            signal_helper_process(pid, libc::SIGTERM);
                             kill_sent_at = Some(Instant::now());
                         }
                     } else if let Some(sent) = kill_sent_at
                         && sent.elapsed() >= Duration::from_millis(300)
                     {
+                        signal_helper_process(pid, libc::SIGKILL);
                         let _ = child.kill();
                         if sent.elapsed() >= Duration::from_secs(2) {
                             break Err("Timed out waiting for privileged helper to exit.".into());
@@ -352,11 +448,18 @@ impl PrivilegedAuthHandle {
             *slot = None;
         }
 
-        let stdout_bytes = stdout_handle
-            .and_then(|h| h.join().ok())
+        // Bound pipe-drain collection to the deadline (or a brief grace after exit)
+        // so a stray descendant holding stdout/stderr open cannot wedge busy state.
+        let drain_deadline = if killed_reason.is_some() {
+            Instant::now() + Duration::from_millis(150)
+        } else {
+            deadline.min(Instant::now() + Duration::from_secs(2))
+        };
+        let stdout_bytes = out_rx
+            .and_then(|rx| recv_until(&rx, drain_deadline))
             .unwrap_or_default();
-        let stderr_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
+        let stderr_bytes = err_rx
+            .and_then(|rx| recv_until(&rx, drain_deadline))
             .unwrap_or_default();
 
         if killed_reason == Some("cancelled") || self.cancelled.load(Ordering::SeqCst) {
@@ -380,6 +483,26 @@ impl PrivilegedAuthHandle {
             ))
         }
     }
+}
+
+fn signal_helper_process(pid: u32, sig: libc::c_int) {
+    let raw = pid as libc::pid_t;
+    if raw <= 0 {
+        return;
+    }
+    unsafe {
+        // When the helper started its own session/process group (e.g. systemctl
+        // via setsid), signal the full group so descendants close pipes too.
+        if libc::getpgid(raw) == raw {
+            libc::kill(-raw, sig);
+        }
+        libc::kill(raw, sig);
+    }
+}
+
+fn recv_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    rx.recv_timeout(rem).ok()
 }
 
 pub(crate) fn collapse_whitespace_single_line(raw: &str) -> String {

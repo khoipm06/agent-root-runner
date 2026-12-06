@@ -247,13 +247,40 @@ impl ControlCenterApp {
                 });
         });
     }
+}
 
+pub(crate) fn policy_non_ast_warnings(
+    policy: &crate::guardrails::GuardrailPolicy,
+) -> Vec<&'static str> {
+    let mut normalized = policy.clone();
+    normalized.normalize();
+    let mut warnings = Vec::new();
+    if normalized.disable_all {
+        warnings.push(
+            "All 13 AST categories, environment variable filters, and child resource limits will be skipped.",
+        );
+        return warnings;
+    }
+    if normalized.bypasses_rlimits() {
+        warnings.push(
+            "Disabling 'resource' also removes child resource limits (RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE, RLIMIT_NPROC).",
+        );
+    }
+    if normalized.bypasses_env_blacklist() {
+        warnings.push(
+            "Disabling both 'evasion' and 'linker' also bypasses the environment variable blacklist (except PATH, BASH_ENV, and ENV).",
+        );
+    }
+    warnings
+}
+
+impl ControlCenterApp {
     pub(super) fn render_risk_warning_modal(&mut self, ctx: &egui::Context) {
         let Some(action) = self.pending_risky.clone() else {
             return;
         };
 
-        let (danger_mode, disabled) = match &action {
+        let (raw_danger_mode, raw_disabled) = match &action {
             PendingRiskyAction::Arm {
                 danger_mode,
                 disabled,
@@ -262,8 +289,16 @@ impl ControlCenterApp {
             PendingRiskyAction::UpdateGuardrails {
                 danger_mode,
                 disabled,
+                ..
             } => (*danger_mode, disabled.clone()),
         };
+        let mut effective = crate::guardrails::GuardrailPolicy {
+            disable_all: raw_danger_mode,
+            disabled_categories: raw_disabled,
+        };
+        effective.normalize();
+        let danger_mode = effective.disable_all;
+        let warnings = policy_non_ast_warnings(&effective);
 
         egui::Window::new("Confirm Guardrail Override")
             .collapsible(false)
@@ -285,15 +320,12 @@ impl ControlCenterApp {
                             .strong()
                             .color(INK_PRIMARY),
                     );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "All 13 AST categories, environment variable filters, and child resource limits will be skipped.",
-                        )
-                        .color(INK_SECONDARY),
-                    );
                 } else {
-                    let list: Vec<&str> = disabled.iter().map(String::as_str).collect();
+                    let list: Vec<&str> = effective
+                        .disabled_categories
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
                     ui.label(
                         RichText::new(format!(
                             "Bypass {} category(ies): {}",
@@ -310,6 +342,16 @@ impl ControlCenterApp {
                             "Selected safety categories will not block root commands during this session.",
                         )
                         .color(INK_SECONDARY),
+                    );
+                }
+                for warn in &warnings {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(*warn).color(if danger_mode {
+                            INK_SECONDARY
+                        } else {
+                            STATUS_WARN
+                        }),
                     );
                 }
 

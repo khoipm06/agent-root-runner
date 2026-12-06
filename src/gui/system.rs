@@ -622,12 +622,10 @@ impl ControlCenterApp {
     }
 
     fn run_systemctl_verb(&self, verb: &'static str, ctx: egui::Context) {
-        let fb = Arc::clone(&self.feedback);
-        if let Ok(mut guard) = fb.lock()
-            && !guard.try_begin_privileged(format!("Running systemctl {verb}..."))
-        {
+        if !self.begin_privileged(format!("Running systemctl {verb}...")) {
             return;
         }
+        let fb = Arc::clone(&self.feedback);
         ctx.request_repaint();
         let diag_arc = Arc::clone(&self.system.diag);
         let sock = self.socket.clone();
@@ -656,12 +654,10 @@ impl ControlCenterApp {
     }
 
     fn run_install_command(&self, args: Vec<String>, ok_msg: &str, ctx: egui::Context) {
-        let fb = Arc::clone(&self.feedback);
-        if let Ok(mut guard) = fb.lock()
-            && !guard.try_begin_privileged("Running privileged system operation...")
-        {
+        if !self.begin_privileged("Running privileged system operation...") {
             return;
         }
+        let fb = Arc::clone(&self.feedback);
         ctx.request_repaint();
         let sock = self.socket.clone();
         let diag_arc = Arc::clone(&self.system.diag);

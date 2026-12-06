@@ -79,6 +79,7 @@ impl ActiveTab {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonSnapshot {
     pub(crate) online: bool,
+    pub(crate) socket_path: Option<PathBuf>,
     pub(crate) error: Option<String>,
     pub(crate) version: String,
     pub(crate) daemon_pid: Option<u64>,
@@ -92,6 +93,8 @@ pub(crate) struct DaemonSnapshot {
     pub(crate) quota_remaining: Option<u64>,
     pub(crate) commands_executed: u64,
     pub(crate) lifetime_commands: u64,
+    pub(crate) policy_known: bool,
+    pub(crate) policy_generation: Option<u64>,
     pub(crate) danger_mode: bool,
     pub(crate) partial_bypass: bool,
     pub(crate) disabled_categories: BTreeSet<String>,
@@ -114,6 +117,8 @@ pub(crate) enum PendingRiskyAction {
     UpdateGuardrails {
         danger_mode: bool,
         disabled: BTreeSet<String>,
+        expected_session_id: Option<String>,
+        expected_generation: Option<u64>,
     },
 }
 
@@ -232,19 +237,23 @@ impl Drop for ControlCenterApp {
     }
 }
 
-pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, String> {
+pub fn run_gui(
+    socket_override: Option<&Path>,
+    initial_tab: Option<GuiTabArg>,
+) -> Result<i32, String> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let start_tab = initial_tab.map(ActiveTab::from_arg);
     let uid = unsafe { libc::getuid() };
-    let (lock_path, focus_path) = gui_lock_and_focus_paths(uid);
+    let (lock_path, focus_path) = gui_lock_and_focus_paths(uid)?;
     let Some(instance_lock) = try_acquire_gui_lock_at(&lock_path, &focus_path, start_tab)? else {
         println!("Control Center is already open; signaled existing window to focus.");
         return Ok(0);
     };
 
-    let socket_path = socket.to_path_buf();
+    let initial_socket = crate::rpc::resolve_socket(socket_override);
+    let override_owned = socket_override.map(Path::to_path_buf);
     let snapshot = Arc::new(Mutex::new(DaemonSnapshot::default()));
     let feedback = Arc::new(Mutex::new(WorkerFeedback::default()));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -261,7 +270,7 @@ pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, Str
     let snap_clone = Arc::clone(&snapshot);
     let fb_clone = Arc::clone(&feedback);
     let stop_clone = Arc::clone(&stop_flag);
-    let sock_for_app = socket_path.clone();
+    let sock_for_app = initial_socket;
 
     eframe::run_native(
         "Agent Root Runner",
@@ -271,13 +280,12 @@ pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, Str
             configure_theme(&cc.egui_ctx);
 
             let poller_ctx = cc.egui_ctx.clone();
-            let poller_sock = socket_path.clone();
             let poller_snap = Arc::clone(&snap_clone);
             let poller_fb = Arc::clone(&fb_clone);
             let poller_stop = Arc::clone(&stop_clone);
             std::thread::spawn(move || {
                 poll_daemon_loop(
-                    poller_sock,
+                    override_owned,
                     focus_path,
                     poller_snap,
                     poller_fb,
@@ -335,6 +343,27 @@ impl eframe::App for ControlCenterApp {
         }
 
         let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+        if let Some(ref discovered) = snap.socket_path
+            && *discovered != self.socket
+        {
+            self.socket = discovered.clone();
+        }
+
+        if let Some(PendingRiskyAction::UpdateGuardrails {
+            expected_session_id,
+            ..
+        }) = &self.pending_risky
+            && (!snap.armed || snap.session_id != *expected_session_id)
+        {
+            self.pending_risky = None;
+            self.risk_acknowledged_checkbox = false;
+            if let Ok(mut fb) = self.feedback.lock() {
+                fb.set_notice(
+                    "Active session changed; cancelled pending guardrail confirmation.",
+                    true,
+                );
+            }
+        }
 
         if snap.armed && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::D)) {
             self.disarm_immediately();
@@ -342,9 +371,11 @@ impl eframe::App for ControlCenterApp {
 
         if snap.armed != self.last_synced_armed || snap.session_id != self.last_synced_session {
             if snap.armed {
-                self.staged_danger_mode = snap.danger_mode;
-                self.staged_disabled = snap.disabled_categories.clone();
-                self.guardrail_edits_dirty = false;
+                if snap.policy_known {
+                    self.staged_danger_mode = snap.danger_mode;
+                    self.staged_disabled = snap.disabled_categories.clone();
+                    self.guardrail_edits_dirty = false;
+                }
             } else if self.last_synced_armed && !snap.armed {
                 self.staged_danger_mode = false;
                 self.staged_disabled.clear();
@@ -352,7 +383,7 @@ impl eframe::App for ControlCenterApp {
             }
             self.last_synced_armed = snap.armed;
             self.last_synced_session = snap.session_id.clone();
-        } else if snap.armed && !self.guardrail_edits_dirty {
+        } else if snap.armed && snap.policy_known && !self.guardrail_edits_dirty {
             self.staged_danger_mode = snap.danger_mode;
             self.staged_disabled = snap.disabled_categories.clone();
         }
@@ -422,7 +453,7 @@ impl ControlCenterApp {
                         self.disarm_immediately();
                     }
 
-                    if snap.danger_mode || snap.partial_bypass {
+                    if snap.danger_mode || snap.partial_bypass || !snap.policy_known {
                         ui.add_space(4.0);
                         if secondary_button(ui, "Restore Guardrails", !is_busy) {
                             self.reset_guardrails_now();
@@ -493,6 +524,12 @@ impl ControlCenterApp {
             (STATUS_DANGER, "Offline".to_string(), STATUS_DANGER)
         } else if !snap.armed {
             (INK_MUTED, "Disarmed".to_string(), INK_SECONDARY)
+        } else if !snap.policy_known {
+            (
+                STATUS_WARN,
+                "Armed · Policy unknown".to_string(),
+                STATUS_WARN,
+            )
         } else if snap.danger_mode {
             (
                 STATUS_DANGER,
@@ -573,6 +610,16 @@ impl ControlCenterApp {
 
     pub(crate) fn is_privileged_busy(&self) -> bool {
         self.feedback.lock().map(|fb| fb.busy).unwrap_or(false)
+    }
+
+    pub(crate) fn begin_privileged(&self, label: impl Into<String>) -> bool {
+        if let Ok(mut guard) = self.feedback.lock()
+            && guard.try_begin_privileged(label)
+        {
+            self.auth.reset();
+            return true;
+        }
+        false
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
@@ -691,10 +738,19 @@ impl ControlCenterApp {
 
     pub(crate) fn request_guardrails_update(&mut self) {
         if self.staged_danger_mode || !self.staged_disabled.is_empty() {
+            let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+            if !snap.armed || snap.session_id.is_none() {
+                if let Ok(mut fb) = self.feedback.lock() {
+                    fb.set_notice("No active ARM session to update guardrails.", true);
+                }
+                return;
+            }
             self.risk_acknowledged_checkbox = false;
             self.pending_risky = Some(PendingRiskyAction::UpdateGuardrails {
                 danger_mode: self.staged_danger_mode,
                 disabled: self.staged_disabled.clone(),
+                expected_session_id: snap.session_id,
+                expected_generation: snap.policy_generation,
             });
         } else {
             self.reset_guardrails_now();
@@ -730,12 +786,20 @@ impl ControlCenterApp {
             PendingRiskyAction::UpdateGuardrails {
                 danger_mode,
                 disabled,
+                expected_session_id,
+                expected_generation,
             } => {
                 let list: Vec<String> = disabled.iter().cloned().collect();
                 let mut rpc_params = Map::new();
                 rpc_params.insert("disable_all".into(), json!(danger_mode));
                 rpc_params.insert("disabled_categories".into(), json!(list));
                 rpc_params.insert("acknowledge_risk".into(), json!(true));
+                if let Some(ref sid) = expected_session_id {
+                    rpc_params.insert("expected_session_id".into(), json!(sid));
+                }
+                if let Some(rev) = expected_generation {
+                    rpc_params.insert("expected_generation".into(), json!(rev));
+                }
 
                 let mut cmd = vec!["guardrails".into(), "set".into()];
                 if danger_mode {
@@ -744,6 +808,14 @@ impl ControlCenterApp {
                     let joined: Vec<&str> = disabled.iter().map(String::as_str).collect();
                     cmd.push("--disabled".into());
                     cmd.push(joined.join(","));
+                }
+                if let Some(sid) = expected_session_id {
+                    cmd.push("--session-id".into());
+                    cmd.push(sid);
+                }
+                if let Some(rev) = expected_generation {
+                    cmd.push("--generation".into());
+                    cmd.push(rev.to_string());
                 }
                 cmd.push("--accept-risk".into());
                 self.run_management_action_inner(
@@ -819,12 +891,10 @@ impl ControlCenterApp {
         success_msg: &str,
         clear_guardrail_dirty_on_ok: bool,
     ) {
-        let fb = Arc::clone(&self.feedback);
-        if let Ok(mut guard) = fb.lock()
-            && !guard.try_begin_privileged(busy_label)
-        {
+        if !self.begin_privileged(busy_label) {
             return;
         }
+        let fb = Arc::clone(&self.feedback);
         self.egui_ctx.request_repaint();
         let ctx = self.egui_ctx.clone();
         let socket = self.socket.clone();
@@ -835,13 +905,29 @@ impl ControlCenterApp {
                 match crate::rpc::rpc(&socket, method, params, Duration::from_secs(10)) {
                     Ok(resp) if resp.get("error").is_none() => Ok(String::new()),
                     Ok(resp) if resp["error"]["code"].as_i64() == Some(-32003) => {
-                        run_root_cli(&auth, &socket, &cli_subcmd_args)
+                        if auth.is_cancelled() {
+                            Err("Authorization cancelled.".to_string())
+                        } else {
+                            run_root_cli(&auth, &socket, &cli_subcmd_args)
+                        }
                     }
                     Ok(resp) => Err(resp["error"]["message"]
                         .as_str()
                         .unwrap_or("Daemon RPC error")
                         .to_string()),
-                    Err(_) => run_root_cli(&auth, &socket, &cli_subcmd_args),
+                    Err(e)
+                        if e.starts_with("Cannot connect to daemon")
+                            && e.contains("Permission denied") =>
+                    {
+                        if auth.is_cancelled() {
+                            Err("Authorization cancelled.".to_string())
+                        } else {
+                            run_root_cli(&auth, &socket, &cli_subcmd_args)
+                        }
+                    }
+                    Err(e) => Err(format!(
+                        "Uncertain daemon response during '{method}' ({e}); verify current session status before retrying."
+                    )),
                 }
             } else {
                 run_root_cli(&auth, &socket, &cli_subcmd_args)
