@@ -884,3 +884,54 @@ fn audit_exec_aborted_attributes_to_original_session_even_after_rearm() {
     );
     let _ = fs::remove_file(p);
 }
+
+#[test]
+fn bypass_arm_refuses_to_replace_active_session_unless_explicitly_named() {
+    let (m, p) = machine();
+    let protected = m.arm(Some(60), None, false, 0, 1).unwrap();
+    let sid_a = protected["session_id"].as_str().unwrap().to_string();
+    let full_danger = GuardrailPolicy {
+        disable_all: true,
+        disabled_categories: std::collections::BTreeSet::new(),
+    };
+
+    // Unfenced bypass ARM must not silently replace an active protected session.
+    let err1 = m
+        .arm_with_policy(Some(60), None, false, full_danger.clone(), true, 0, 1)
+        .unwrap_err();
+    assert_eq!(err1.reason.as_deref(), Some("SESSION_MISMATCH"));
+    assert_eq!(m.status().unwrap()["session_id"], sid_a);
+    assert!(!m.active_guardrail_policy().unwrap().0.has_any_bypass());
+
+    // Expect-disarmed fence also refuses when another operator armed session A.
+    let err2 = m
+        .arm_with_policy_checked(
+            Some(60),
+            None,
+            false,
+            full_danger.clone(),
+            true,
+            Some(None),
+            0,
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(err2.reason.as_deref(), Some("SESSION_MISMATCH"));
+
+    // Explicitly naming the active session A allows deliberate replacement.
+    let ok = m
+        .arm_with_policy_checked(
+            Some(60),
+            None,
+            false,
+            full_danger,
+            true,
+            Some(Some(&sid_a)),
+            0,
+            1,
+        )
+        .unwrap();
+    assert_ne!(ok["session_id"], sid_a);
+    assert!(m.active_guardrail_policy().unwrap().0.disable_all);
+    let _ = fs::remove_file(p);
+}

@@ -87,6 +87,18 @@ enum Commands {
             help = "Accept full responsibility when disabling guardrails non-interactively"
         )]
         accept_risk: bool,
+        #[arg(
+            long,
+            conflicts_with = "expect_disarmed",
+            help = "Require replacing this exact active ARM session ID"
+        )]
+        replace_session_id: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "replace_session_id",
+            help = "Require the daemon to be currently disarmed before arming"
+        )]
+        expect_disarmed: bool,
     },
     #[command(about = "Extend an active arm session's duration or command quota (requires root)")]
     Extend {
@@ -240,6 +252,8 @@ fn run() -> Result<i32, String> {
             danger_mode,
             disable_guardrails,
             accept_risk,
+            replace_session_id,
+            expect_disarmed,
         } => {
             let cleaned = cli_guardrails::validate_category_list(&disable_guardrails)?;
             let mut effective = guardrails::GuardrailPolicy {
@@ -269,6 +283,11 @@ fn run() -> Result<i32, String> {
                 p.insert("danger_mode".into(), json!(danger_mode));
                 p.insert("disabled_categories".into(), json!(cleaned));
                 p.insert("acknowledge_risk".into(), json!(ack));
+            }
+            if expect_disarmed {
+                p.insert("expected_session_id".into(), Value::Null);
+            } else if let Some(sid) = replace_session_id {
+                p.insert("expected_session_id".into(), json!(sid));
             }
             let res = management(cli.socket.as_deref(), "arm", p)?;
             if res == 0 {

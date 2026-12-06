@@ -96,6 +96,7 @@ enum McpAction {
 struct McpJob {
     id: Value,
     params: Map<String, Value>,
+    socket: PathBuf,
 }
 
 fn write_mcp_response<W: Write>(writer: &Mutex<W>, response: &Value) -> Result<(), String> {
@@ -128,11 +129,10 @@ pub fn mcp(socket: Option<&Path>) -> Result<i32, String> {
         .name("arr-mcp-exec".into())
         .spawn(move || {
             while let Ok(job) = job_rx.recv() {
-                let sock = pinned_socket
-                    .clone()
-                    .unwrap_or_else(|| resolve_socket(None));
-                let response = mcp_call(job.id, &job.params, &sock);
-                let _ = write_mcp_response(&worker_out, &response);
+                let response = mcp_call(job.id, &job.params, &job.socket);
+                if write_mcp_response(&worker_out, &response).is_err() {
+                    break;
+                }
             }
         })
         .map_err(|e| format!("Cannot spawn MCP tool worker: {e}"))?;
@@ -163,33 +163,42 @@ pub fn mcp(socket: Option<&Path>) -> Result<i32, String> {
                     break Err(err);
                 }
             }
-            McpAction::ToolCall { id, params } => match job_tx.try_send(McpJob { id, params }) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(job)) => {
-                    let busy = rpc_error(
-                        job.id,
-                        -32000,
-                        format!(
-                            "Too many queued MCP tool calls (limit {MAX_CONCURRENT_MCP_CALLS}); retry shortly"
-                        ),
-                        Some(json!({"reason":"MCP_BUSY"})),
-                    );
-                    if let Err(err) = write_mcp_response(&writer, &busy) {
-                        break Err(err);
+            McpAction::ToolCall { id, params } => {
+                let target_socket = pinned_socket
+                    .clone()
+                    .unwrap_or_else(|| resolve_socket(None));
+                match job_tx.try_send(McpJob {
+                    id,
+                    params,
+                    socket: target_socket,
+                }) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(job)) => {
+                        let busy = rpc_error(
+                            job.id,
+                            -32000,
+                            format!(
+                                "Too many queued MCP tool calls (limit {MAX_CONCURRENT_MCP_CALLS}); retry shortly"
+                            ),
+                            Some(json!({"reason":"MCP_BUSY"})),
+                        );
+                        if let Err(err) = write_mcp_response(&writer, &busy) {
+                            break Err(err);
+                        }
+                    }
+                    Err(mpsc::TrySendError::Disconnected(job)) => {
+                        let resp = rpc_error(
+                            job.id,
+                            -32603,
+                            "MCP tool worker terminated unexpectedly",
+                            None,
+                        );
+                        if let Err(err) = write_mcp_response(&writer, &resp) {
+                            break Err(err);
+                        }
                     }
                 }
-                Err(mpsc::TrySendError::Disconnected(job)) => {
-                    let resp = rpc_error(
-                        job.id,
-                        -32603,
-                        "MCP tool worker terminated unexpectedly",
-                        None,
-                    );
-                    if let Err(err) = write_mcp_response(&writer, &resp) {
-                        break Err(err);
-                    }
-                }
-            },
+            }
         }
     };
     drop(job_tx);

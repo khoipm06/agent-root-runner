@@ -388,7 +388,13 @@ impl Daemon {
         };
         let limit = limit.clamp(1, 1000);
         match self.state.audit().tail_lines(limit) {
-            Ok(lines) => rpc_result(id, json!({ "lines": lines })),
+            Ok(lines) => rpc_result(
+                id,
+                json!({
+                    "lines": lines,
+                    "audit_log_path": self.state.audit().path().to_string_lossy(),
+                }),
+            ),
             Err(e) => rpc_error(id, -32603, format!("Failed to read audit logs: {e}"), None),
         }
     }
@@ -460,16 +466,30 @@ impl Daemon {
                 Some(json!({"reason":"INVALID_PARAMS"})),
             );
         }
+        let expected_session_id = match pms.get("expected_session_id") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) if !s.is_empty() => Some(Some(s.as_str())),
+            _ => {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: expected_session_id must be a non-empty string or null",
+                    Some(json!({"reason":"INVALID_PARAMS"})),
+                );
+            }
+        };
         let (policy, acknowledge_risk) = match parse_policy_params(&id, &pms, "danger_mode") {
             Ok(v) => v,
             Err(err_resp) => return err_resp,
         };
-        match self.state.arm_with_policy(
+        match self.state.arm_with_policy_checked(
             duration,
             quota,
             forever,
             policy,
             acknowledge_risk,
+            expected_session_id,
             p.uid,
             p.pid,
         ) {

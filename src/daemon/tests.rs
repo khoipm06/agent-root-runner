@@ -461,27 +461,41 @@ fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed(
     ));
     let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
     let fired = Arc::new(AtomicBool::new(false));
+    let worker_timed_out = Arc::new(AtomicBool::new(false));
     let gate_hook = Arc::clone(&gate);
     let fired_hook = Arc::clone(&fired);
+    let worker_timed_out_hook = Arc::clone(&worker_timed_out);
     daemon.after_eval_hook = Some(Arc::new(move || {
         if !fired_hook.swap(true, Ordering::SeqCst) {
             let (lock, cv) = &*gate_hook;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             g.entered = true;
             cv.notify_all();
-            let _ = cv.wait_timeout_while(g, Duration::from_secs(5), |s| !s.released);
+            let (g, _) = cv
+                .wait_timeout_while(g, Duration::from_secs(5), |s| !s.released)
+                .unwrap_or_else(|e| e.into_inner());
+            if !g.released {
+                worker_timed_out_hook.store(true, Ordering::SeqCst);
+            }
         }
     }));
 
     let daemon = Arc::new(daemon);
     state.arm(None, Some(5), false, 0, 1).unwrap();
 
+    // Verify our fixture is genuinely denied under default guardrails first.
+    let probe_cmd = "echo 'printf policy-ok' | sh";
+    assert!(
+        !crate::guardrails::evaluate(probe_cmd).allowed,
+        "fixture command must be denied under default policy"
+    );
+
     let d_exec = Arc::clone(&daemon);
     let exec_worker = std::thread::spawn(move || {
         let peer = test_peer();
         let mut p = Map::new();
-        // POSIX shell eval: blocked under default policy, exits 0 under Dangerous Mode.
-        p.insert("command".into(), json!("eval 'printf policy-ok'"));
+        // Piped shell: blocked under default policy, exits 0 under Dangerous Mode.
+        p.insert("command".into(), json!(probe_cmd));
         d_exec.exec_rpc(json!(1), p, &peer)
     });
 
@@ -501,6 +515,10 @@ fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed(
     drop(_release_guard);
 
     let resp = exec_worker.join().unwrap();
+    assert!(
+        !worker_timed_out.load(Ordering::SeqCst),
+        "exec worker gate timed out before policy update was released"
+    );
     assert!(
         resp.get("error").is_none(),
         "exec must retry under newly applied Dangerous Mode without misattributing old denial: {resp}"

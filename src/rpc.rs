@@ -169,11 +169,17 @@ impl RpcClient {
         }
 
         self.connect()?;
-        let res = self.exchange(&req, timeout);
-        if res.is_err() {
-            self.stream = None;
+        match self.exchange(&req, timeout) {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                self.stream = None;
+                if !method_is_idempotent_read(method) {
+                    Err(format!("{err} (request outcome uncertain; not replayed)"))
+                } else {
+                    Err(err)
+                }
+            }
         }
-        res
     }
 
     fn connect(&mut self) -> Result<(), String> {
@@ -456,24 +462,27 @@ mod tests {
 
     #[test]
     fn daemon_line_reader_rejects_oversized_without_draining_stream() {
-        let mut data = vec![b'x'; 200];
-        data.extend_from_slice(b"TAIL\nnext\n");
-        let mut reader = BufReader::with_capacity(16, io::Cursor::new(data.clone()));
-        let err = read_limited_line_mode(&mut reader, 64, false).unwrap_err();
+        // Exercise the actual daemon-facing `read_limited_line` (> MAX_BUFFER)
+        // to ensure it rejects immediately without draining through the newline.
+        let mut big = vec![b'x'; MAX_BUFFER + 128 * 1024];
+        big.extend_from_slice(b"TAIL\nnext\n");
+        let mut daemon_reader = BufReader::with_capacity(64 * 1024, io::Cursor::new(big));
+        let err = read_limited_line(&mut daemon_reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        // Must stop well before reading through the oversized frame's newline.
-        let pos = reader.get_ref().position() as usize;
+        let pos = daemon_reader.get_ref().position() as usize;
         assert!(
-            pos < 200,
-            "daemon reader drained past limit toward newline (pos={pos})"
+            pos < MAX_BUFFER + 128 * 1024,
+            "daemon reader drained past MAX_BUFFER toward newline (pos={pos})"
         );
         let mut rest = Vec::new();
-        reader.read_to_end(&mut rest).unwrap();
+        daemon_reader.read_to_end(&mut rest).unwrap();
         assert!(
             rest.ends_with(b"TAIL\nnext\n"),
             "daemon reader unexpectedly drained past the oversized frame's newline"
         );
 
+        let mut data = vec![b'x'; 200];
+        data.extend_from_slice(b"TAIL\nnext\n");
         let mut reader2 = BufReader::with_capacity(16, io::Cursor::new(data));
         let err2 = read_limited_line_with(&mut reader2, 64).unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
@@ -483,6 +492,8 @@ mod tests {
 
     #[test]
     fn rpc_client_does_not_replay_state_changing_call_after_lost_reply() {
+        use std::sync::atomic::AtomicBool;
+
         let dir = std::env::temp_dir().join(format!(
             "arr-rpc-noreplay-{}-{}",
             std::process::id(),
@@ -493,6 +504,8 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let exec_calls = Arc::new(AtomicUsize::new(0));
         let exec_calls_srv = exec_calls.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = done.clone();
 
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -516,9 +529,29 @@ mod tests {
             exec_calls_srv.fetch_add(1, Ordering::SeqCst);
             drop(writer);
             drop(reader);
+
+            // 3. Keep listener open to catch any forbidden reconnect/replay attempt
+            // and also handle a subsequent fresh-connection mutation test.
+            listener.set_nonblocking(true).unwrap();
+            let observe_until = std::time::Instant::now() + Duration::from_secs(3);
+            while !done_srv.load(Ordering::SeqCst) && std::time::Instant::now() < observe_until {
+                if let Ok((s2, _)) = listener.accept() {
+                    let _ = s2.set_nonblocking(false);
+                    let mut r2 = BufReader::new(s2);
+                    let mut l2 = String::new();
+                    if r2.read_line(&mut l2).unwrap_or(0) > 0
+                        && let Ok(v) = serde_json::from_str::<Value>(&l2)
+                        && v["method"] == "exec"
+                    {
+                        exec_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         });
 
-        let mut client = RpcClient::new(sock);
+        let mut client = RpcClient::new(sock.clone());
         client
             .call("ping", Map::new(), Duration::from_secs(2))
             .unwrap();
@@ -527,14 +560,28 @@ mod tests {
             .unwrap_err();
         assert!(
             err.contains("not replayed"),
-            "state-changing failure should report uncertain outcome without replay: {err}"
+            "cached-connection mutation failure must report uncertain outcome: {err}"
         );
-        server.join().unwrap();
+        // Wait briefly while listener is still open to verify no second exec arrives.
+        std::thread::sleep(Duration::from_millis(80));
         assert_eq!(
             exec_calls.load(Ordering::SeqCst),
             1,
             "state-changing exec must not be replayed on reconnect"
         );
+
+        // Fresh connection losing its reply must also report uncertain outcome.
+        let mut fresh = RpcClient::new(sock);
+        let fresh_err = fresh
+            .call("exec", Map::new(), Duration::from_secs(2))
+            .unwrap_err();
+        assert!(
+            fresh_err.contains("not replayed"),
+            "fresh-connection mutation failure must also report uncertain outcome: {fresh_err}"
+        );
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

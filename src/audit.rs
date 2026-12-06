@@ -31,7 +31,19 @@ impl std::fmt::Debug for AuditLogger {
     }
 }
 
+pub fn default_user_audit_path() -> PathBuf {
+    let state_dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    state_dir.join("agent-root-runner/audit.log")
+}
+
 impl AuditLogger {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn open(custom: Option<&str>, user_mode: bool) -> Result<Self, String> {
         let explicit_path =
             custom.is_some() || std::env::var_os("AGENT_ROOT_RUNNER_AUDIT_LOG").is_some();
@@ -42,11 +54,7 @@ impl AuditLogger {
         } else if unsafe { libc::geteuid() } == 0 && !user_mode {
             PathBuf::from(PROD_AUDIT_PATH)
         } else {
-            let state_dir = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
-                .unwrap_or_else(|| PathBuf::from("/tmp"));
-            state_dir.join("agent-root-runner/audit.log")
+            default_user_audit_path()
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)

@@ -290,6 +290,7 @@ impl StateMachine {
             pid,
         )
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn arm_with_policy(
         &self,
@@ -298,6 +299,30 @@ impl StateMachine {
         forever: bool,
         policy: GuardrailPolicy,
         acknowledge_risk: bool,
+        uid: u32,
+        pid: i32,
+    ) -> Result<Value, RpcError> {
+        self.arm_with_policy_checked(
+            duration,
+            quota,
+            forever,
+            policy,
+            acknowledge_risk,
+            None,
+            uid,
+            pid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_with_policy_checked(
+        &self,
+        duration: Option<u64>,
+        quota: Option<u64>,
+        forever: bool,
+        policy: GuardrailPolicy,
+        acknowledge_risk: bool,
+        expected_session_id: Option<Option<&str>>,
         uid: u32,
         pid: i32,
     ) -> Result<Value, RpcError> {
@@ -374,6 +399,13 @@ impl StateMachine {
                 reason: Some("COMMAND_IN_FLIGHT".into()),
             });
         }
+        if g.armed
+            && expired(&g)
+            && let Err(e) = self.transition(&mut g, "TIMEOUT_EXPIRED", "TIMEOUT_LOCK", None)
+        {
+            return Err(RpcError::internal(e));
+        }
+        validate_arm_session_fence(&g, &policy, expected_session_id)?;
         g.generation += 1;
         g.armed = true;
         g.commands = 0;

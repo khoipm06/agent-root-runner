@@ -99,6 +99,41 @@ pub(super) fn round2(v: f64) -> f64 {
 
 use crate::guardrails::GUARDRAIL_CATEGORIES;
 
+pub(super) fn validate_arm_session_fence(
+    g: &Inner,
+    policy: &GuardrailPolicy,
+    expected_session_id: Option<Option<&str>>,
+) -> Result<(), RpcError> {
+    let current_sid = if g.armed {
+        g.session.as_ref().map(|s| s.id.as_str())
+    } else {
+        None
+    };
+    if let Some(expected) = expected_session_id
+        && current_sid != expected
+    {
+        return Err(RpcError {
+            code: -32000,
+            message:
+                "Active ARM session changed before confirmation completed; review current state and retry."
+                    .into(),
+            reason: Some("SESSION_MISMATCH".into()),
+        });
+    }
+    if policy.has_any_bypass()
+        && let Some(active_sid) = current_sid
+        && expected_session_id != Some(Some(active_sid))
+    {
+        return Err(RpcError {
+            code: -32000,
+            message: "Refusing to replace an active ARM session with bypassed guardrails unless the replaced session ID is explicitly confirmed."
+                .into(),
+            reason: Some("SESSION_MISMATCH".into()),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_and_normalize_policy(
     mut policy: GuardrailPolicy,
     acknowledge_risk: bool,
