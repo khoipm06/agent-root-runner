@@ -15,8 +15,10 @@ use signal_hook::{
 };
 
 mod dialogs;
+mod lock;
 mod process;
 use self::dialogs::*;
+pub use self::lock::{is_tray_running_for_uid, try_acquire_tray_lock};
 pub use self::process::*;
 
 #[derive(Clone, Debug)]
@@ -28,6 +30,7 @@ pub struct RootRunnerTray {
     remaining_seconds: Option<u64>,
     quota_remaining: Option<u64>,
     commands_executed: u64,
+    policy_known: bool,
     danger_mode: bool,
     disabled_guardrails_count: usize,
 }
@@ -42,6 +45,7 @@ impl RootRunnerTray {
             remaining_seconds: None,
             quota_remaining: None,
             commands_executed: 0,
+            policy_known: true,
             danger_mode: false,
             disabled_guardrails_count: 0,
         }
@@ -63,7 +67,9 @@ impl ksni::Tray for RootRunnerTray {
         if !self.available {
             "Agent Root Runner (Offline)".into()
         } else if self.armed {
-            let suffix = if self.danger_mode {
+            let suffix = if !self.policy_known {
+                " [POLICY?]"
+            } else if self.danger_mode {
                 " [DANGER]"
             } else if self.disabled_guardrails_count > 0 {
                 " [BYPASS]"
@@ -86,7 +92,9 @@ impl ksni::Tray for RootRunnerTray {
 
     fn icon_name(&self) -> String {
         if self.armed {
-            if self.danger_mode {
+            if !self.policy_known {
+                "security-medium".into()
+            } else if self.danger_mode {
                 "dialog-warning".into()
             } else if self.disabled_guardrails_count > 0 {
                 "security-medium".into()
@@ -115,7 +123,9 @@ impl ksni::Tray for RootRunnerTray {
             } else {
                 "Active session".into()
             };
-            let gr_str = if self.danger_mode {
+            let gr_str = if !self.policy_known {
+                "Guardrail policy unavailable".into()
+            } else if self.danger_mode {
                 "Dangerous Mode: all guardrails skipped".into()
             } else if self.disabled_guardrails_count > 0 {
                 format!("{} guardrail(s) disabled", self.disabled_guardrails_count)
@@ -164,7 +174,9 @@ impl ksni::Tray for RootRunnerTray {
         );
 
         if self.armed {
-            let gr_label = if self.danger_mode {
+            let gr_label = if !self.policy_known {
+                "Guardrails: Unknown (query failed)".to_string()
+            } else if self.danger_mode {
                 "Guardrails: Dangerous Mode (All Off)".to_string()
             } else if self.disabled_guardrails_count > 0 {
                 format!("Guardrails: {} disabled", self.disabled_guardrails_count)
@@ -277,32 +289,34 @@ impl ksni::Tray for RootRunnerTray {
                 );
             }
 
-            if self.danger_mode || self.disabled_guardrails_count > 0 {
-                let sock_restore = self.socket.clone();
-                items.push(
-                    StandardItem {
-                        label: "Restore All Guardrails".into(),
-                        icon_name: "security-high".into(),
-                        activate: Box::new(move |_| {
-                            spawn_guardrails(&sock_restore, &["reset"]);
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            } else {
-                let sock_danger = self.socket.clone();
-                items.push(
-                    StandardItem {
-                        label: "Dangerous Mode (Skip All Guardrails)...".into(),
-                        icon_name: "dialog-warning".into(),
-                        activate: Box::new(move |_| {
-                            prompt_tray_danger_mode(sock_danger.clone());
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
+            if self.policy_known {
+                if self.danger_mode || self.disabled_guardrails_count > 0 {
+                    let sock_restore = self.socket.clone();
+                    items.push(
+                        StandardItem {
+                            label: "Restore All Guardrails".into(),
+                            icon_name: "security-high".into(),
+                            activate: Box::new(move |_| {
+                                spawn_guardrails(&sock_restore, &["reset"]);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                } else {
+                    let sock_danger = self.socket.clone();
+                    items.push(
+                        StandardItem {
+                            label: "Dangerous Mode (Skip All Guardrails)...".into(),
+                            icon_name: "dialog-warning".into(),
+                            activate: Box::new(move |_| {
+                                prompt_tray_danger_mode(sock_danger.clone());
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
             }
 
             let sock = self.socket.clone();
@@ -416,7 +430,10 @@ impl ksni::Tray for RootRunnerTray {
     }
 }
 
-pub fn run_tray(socket: &Path) -> Result<i32, String> {
+pub fn run_tray(socket_override: Option<&Path>) -> Result<i32, String> {
+    if unsafe { libc::geteuid() } == 0 || unsafe { libc::getuid() } == 0 {
+        return Err("System tray indicator cannot run as root.".into());
+    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -432,7 +449,8 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
     let _ = flag::register(SIGTERM, stop.clone());
     let _ = flag::register(SIGINT, stop.clone());
 
-    let tray = RootRunnerTray::new(socket.to_path_buf());
+    let mut client = crate::rpc::RpcClient::from_override(socket_override);
+    let tray = RootRunnerTray::new(client.socket_path().to_path_buf());
 
     let handle = tray
         .spawn()
@@ -443,7 +461,6 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
     let mut notified_session_id: Option<String> = None;
     let mut notified_expiry = false;
 
-    let mut client = crate::rpc::RpcClient::new(socket.to_path_buf());
     while !stop.load(Ordering::Relaxed) {
         if handle.is_closed() {
             break;
@@ -453,12 +470,15 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
         let gr_resp = client
             .call("guardrails_status", Map::new(), Duration::from_secs(2))
             .ok();
+        let active_socket = client.socket_path().to_path_buf();
 
+        let mut status_sid: Option<String> = None;
         if let Ok(v) = &resp
             && let Some(res) = v.get("result")
         {
             let is_armed = res["is_armed"].as_bool().unwrap_or(false);
             let session_id = res["session_id"].as_str().map(|s| s.to_string());
+            status_sid = session_id.clone();
             if session_id != notified_session_id {
                 notified_session_id = session_id;
                 notified_expiry = false;
@@ -481,50 +501,74 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
             }
         }
 
-        let (danger_mode, disabled_count) = gr_resp
+        let verified_policy = gr_resp
             .as_ref()
             .and_then(|v| v.get("result"))
-            .map(|gr| {
-                (
+            .and_then(|gr| {
+                let gr_armed = gr["is_armed"].as_bool()?;
+                let gr_sid = gr["session_id"].as_str().map(str::to_string);
+                Some((
+                    gr_armed,
+                    gr_sid,
                     gr["danger_mode"].as_bool().unwrap_or(false),
                     gr["disabled_categories"]
                         .as_array()
                         .map(Vec::len)
                         .unwrap_or(0),
-                )
-            })
-            .unwrap_or((false, 0));
+                ))
+            });
 
-        let updated = handle.update(|tray| match resp {
-            Ok(v) => {
-                if let Some(res) = v.get("result") {
-                    tray.available = true;
-                    tray.armed = res["is_armed"].as_bool().unwrap_or(false);
-                    tray.forever = res["forever"].as_bool().unwrap_or(false);
-                    tray.remaining_seconds =
-                        res["remaining_seconds"].as_f64().map(|v| v.round() as u64);
-                    tray.quota_remaining = res["quota_remaining"].as_u64();
-                    tray.commands_executed = res["commands_executed"].as_u64().unwrap_or(0);
-                    tray.danger_mode = tray.armed && danger_mode;
-                    tray.disabled_guardrails_count = if tray.armed { disabled_count } else { 0 };
-                } else {
+        let updated = handle.update(|tray| {
+            tray.socket = active_socket.clone();
+            match resp {
+                Ok(v) => {
+                    if let Some(res) = v.get("result") {
+                        tray.available = true;
+                        tray.armed = res["is_armed"].as_bool().unwrap_or(false);
+                        tray.forever = res["forever"].as_bool().unwrap_or(false);
+                        tray.remaining_seconds =
+                            res["remaining_seconds"].as_f64().map(|v| v.round() as u64);
+                        tray.quota_remaining = res["quota_remaining"].as_u64();
+                        tray.commands_executed = res["commands_executed"].as_u64().unwrap_or(0);
+                        if !tray.armed {
+                            tray.policy_known = true;
+                            tray.danger_mode = false;
+                            tray.disabled_guardrails_count = 0;
+                        } else if let Some((gr_armed, gr_sid, danger_mode, disabled_count)) =
+                            verified_policy.as_ref()
+                            && *gr_armed
+                            && status_sid.is_some()
+                            && *gr_sid == status_sid
+                        {
+                            tray.policy_known = true;
+                            tray.danger_mode = *danger_mode;
+                            tray.disabled_guardrails_count = *disabled_count;
+                        } else {
+                            tray.policy_known = false;
+                            tray.danger_mode = false;
+                            tray.disabled_guardrails_count = 0;
+                        }
+                    } else {
+                        tray.available = false;
+                        tray.armed = false;
+                        tray.forever = false;
+                        tray.remaining_seconds = None;
+                        tray.quota_remaining = None;
+                        tray.policy_known = true;
+                        tray.danger_mode = false;
+                        tray.disabled_guardrails_count = 0;
+                    }
+                }
+                Err(_) => {
                     tray.available = false;
                     tray.armed = false;
                     tray.forever = false;
                     tray.remaining_seconds = None;
                     tray.quota_remaining = None;
+                    tray.policy_known = true;
                     tray.danger_mode = false;
                     tray.disabled_guardrails_count = 0;
                 }
-            }
-            Err(_) => {
-                tray.available = false;
-                tray.armed = false;
-                tray.forever = false;
-                tray.remaining_seconds = None;
-                tray.quota_remaining = None;
-                tray.danger_mode = false;
-                tray.disabled_guardrails_count = 0;
             }
         });
 
@@ -592,5 +636,23 @@ mod tests {
             .collect();
         assert!(quota_ext.iter().any(|l| l == "Extend (+5 commands)"));
         assert!(!quota_ext.iter().any(|l| l.contains("minutes")));
+
+        let mut unknown = RootRunnerTray::new(PathBuf::from("/tmp/arr-test.sock"));
+        unknown.available = true;
+        unknown.armed = true;
+        unknown.policy_known = false;
+        let unknown_labels = collect_labels(&unknown);
+        assert!(
+            unknown_labels
+                .iter()
+                .any(|l| l.contains("Guardrails: Unknown")),
+            "failed guardrail query must display Unknown, not Full Protection: {unknown_labels:?}"
+        );
+        assert!(
+            !unknown_labels.iter().any(|l| l.contains("Full Protection")
+                || l.contains("Dangerous Mode")
+                || l.contains("Restore All Guardrails")),
+            "failed guardrail query must not pick a guardrail action: {unknown_labels:?}"
+        );
     }
 }

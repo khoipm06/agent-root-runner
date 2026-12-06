@@ -1,4 +1,7 @@
 use super::*;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::fd::AsRawFd;
 
 #[test]
 fn spawn_reaped_reaps_short_lived_child_without_zombie() {
@@ -7,16 +10,29 @@ fn spawn_reaped_reaps_short_lived_child_without_zombie() {
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
+    let tmp_marker = marker.with_extension("pid.tmp");
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(format!("printf '%s' \"$$\" > {}", marker.display()));
+    cmd.arg("-c").arg(format!(
+        "printf '%s' \"$$\" > {} && mv {} {}",
+        tmp_marker.display(),
+        tmp_marker.display(),
+        marker.display()
+    ));
     spawn_reaped(&mut cmd).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !marker.exists() && Instant::now() < deadline {
+    let pid: i32 = loop {
+        if let Ok(txt) = fs::read_to_string(&marker)
+            && let Ok(parsed) = txt.trim().parse::<i32>()
+        {
+            break parsed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child did not publish PID marker within deadline"
+        );
         std::thread::sleep(Duration::from_millis(10));
-    }
-    let pid: i32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    };
     let _ = fs::remove_file(&marker);
 
     while Instant::now() < deadline {
@@ -52,6 +68,18 @@ fn tray_cmdline_matcher_accepts_tray_daemon_and_rejects_other_modes() {
     assert!(is_tray_cmdline(
         b"/usr/local/bin/agent-root-runner\0tray\0--socket=/tmp/s.sock\0"
     ));
+    assert_eq!(
+        parse_tray_cmdline(b"/usr/local/bin/agent-root-runner\0--socket\0/tmp/a.sock\0tray\0"),
+        Some(Some(OsString::from("/tmp/a.sock")))
+    );
+    assert_eq!(
+        parse_tray_cmdline(b"/usr/local/bin/agent-root-runner\0tray\0--socket=/tmp/b.sock\0"),
+        Some(Some(OsString::from("/tmp/b.sock")))
+    );
+    assert_eq!(
+        parse_tray_cmdline(b"/usr/local/bin/agent-root-runner\0tray\0"),
+        Some(None)
+    );
 
     assert!(!is_tray_cmdline(
         b"/usr/local/bin/agent-root-runner\0tray\0--stop\0"
@@ -169,7 +197,7 @@ fn systemd_user_run_args_isolate_session_and_filter_env_overrides() {
     ];
     let args = build_systemd_user_run_args(
         Path::new("/usr/local/bin/agent-root-runner"),
-        &["tray".to_string()],
+        &[OsString::from("tray")],
         "Agent Root Runner System Tray",
         &extra_env,
         Some("/tmp/custom.sock"),
@@ -378,4 +406,64 @@ fn stale_reused_pid_in_lockfile_is_ignored_and_readonly_lock_probe_works() {
     assert!(!is_lock_held(&lock_path));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tray_lock_rejects_symlinks_and_nonblocking_fifo_probe() {
+    let dir = std::env::temp_dir().join(format!(
+        "arr-tray-sec-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // Symlink target must not be truncated or opened by try_acquire_tray_lock_at.
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, "preserve").unwrap();
+    let symlink_lock = dir.join("tray.lock");
+    std::os::unix::fs::symlink(&victim, &symlink_lock).unwrap();
+    assert!(try_acquire_tray_lock_at(&symlink_lock).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "preserve");
+    assert!(!is_lock_held(&symlink_lock));
+
+    // FIFO lock path must return false immediately without blocking.
+    let fifo = dir.join("fifo.lock");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let started = Instant::now();
+    assert!(!is_lock_held(&fifo));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pidfd_handle_signals_bound_process_and_detects_exit() {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let handle = ValidatedProcHandle::open_for_test_pid(child.id() as i32)
+        .expect("pidfd_open should succeed on Linux");
+    assert!(!handle.has_exited());
+    assert!(handle.send_signal(SIGTERM).unwrap());
+    let _ = child.wait();
+    assert!(handle.has_exited());
+    // Signaling after exit reports Ok(false) (ESRCH), never signaling a recycled PID.
+    assert!(!handle.send_signal(SIGTERM).unwrap());
+}
+
+#[test]
+fn custom_duration_parser_rejects_invalid_strings_instead_of_mapping_to_unlimited() {
+    use crate::tray::dialogs::parse_custom_duration_minutes;
+    assert_eq!(parse_custom_duration_minutes(""), Ok(0));
+    assert_eq!(parse_custom_duration_minutes("0"), Ok(0));
+    assert_eq!(parse_custom_duration_minutes("15"), Ok(900));
+    assert!(parse_custom_duration_minutes("15m").is_err());
+    assert!(parse_custom_duration_minutes("-5").is_err());
+    assert!(parse_custom_duration_minutes("abc").is_err());
+    assert!(parse_custom_duration_minutes("99999").is_err());
 }

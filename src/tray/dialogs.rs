@@ -1,5 +1,9 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde_json::Map;
 
 use super::{spawn_reaped, spawn_user_unit};
 use crate::installer::resolve_executable_path;
@@ -8,16 +12,88 @@ fn spawn_pkexec_subcmd(socket: &Path, subcmd: &str, extra_args: &[&str]) {
     // Pin the running executable's absolute path (pkexec uses root's secure PATH)
     // and disable pkexec's tty fallback since tray actions have no controlling terminal.
     let exe = resolve_executable_path();
-    let mut cmd = Command::new("pkexec");
-    cmd.arg("--disable-internal-agent").arg(exe);
-    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
-        cmd.arg("--socket").arg(socket);
+    let sock = socket.to_path_buf();
+    let subcmd_owned = subcmd.to_string();
+    let args_owned: Vec<String> = extra_args.iter().map(|s| (*s).to_string()).collect();
+    std::thread::spawn(move || {
+        let mut cmd = Command::new("pkexec");
+        cmd.arg("--disable-internal-agent")
+            .arg(exe)
+            .arg("--socket")
+            .arg(&sock)
+            .arg(&subcmd_owned)
+            .args(&args_owned)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match cmd.output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                // Exit code 126 is standard Polkit user dismissal.
+                if out.status.code() == Some(126) {
+                    return;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!(
+                        "Command '{subcmd_owned}' failed with exit status {:?}.",
+                        out.status.code()
+                    )
+                };
+                send_desktop_notification(
+                    &format!("Agent Root Runner: {subcmd_owned} failed"),
+                    &detail,
+                    "critical",
+                );
+            }
+            Err(e) => {
+                send_desktop_notification(
+                    &format!("Agent Root Runner: {subcmd_owned} failed"),
+                    &format!("Failed to launch pkexec: {e}"),
+                    "critical",
+                );
+            }
+        }
+    });
+}
+
+pub(crate) fn parse_custom_duration_minutes(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(0);
     }
-    cmd.arg(subcmd);
-    for arg in extra_args {
-        cmd.arg(arg);
+    match trimmed.parse::<u64>() {
+        Ok(mins) if mins > 0 && mins <= 1440 => Ok(mins.saturating_mul(60)),
+        Ok(_) => {
+            Err("Duration must be between 1 and 1440 minutes (or 0 / empty for unlimited).".into())
+        }
+        Err(_) => Err(format!(
+            "Invalid duration '{trimmed}'. Enter a whole number of minutes (or 0 / empty for unlimited)."
+        )),
     }
-    let _ = spawn_reaped(&mut cmd);
+}
+
+fn show_validation_error(title: &str, message: &str) {
+    if Path::new("/usr/bin/kdialog").exists() {
+        let _ = Command::new("kdialog")
+            .args(["--title", title, "--error", message])
+            .status();
+    } else if Path::new("/usr/bin/zenity").exists() {
+        let _ = Command::new("zenity")
+            .args([
+                "--error",
+                &format!("--title={title}"),
+                &format!("--text={message}"),
+            ])
+            .status();
+    } else {
+        send_desktop_notification(title, message, "critical");
+    }
 }
 
 pub(super) fn spawn_extend(socket: &Path, extra_args: &[&str]) {
@@ -39,7 +115,7 @@ pub(super) fn prompt_custom_arm(socket: PathBuf) {
                 args.push("--quota".to_string());
                 args.push(q.to_string());
             } else {
-                args.push("--forever".to_string());
+                return;
             }
             let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             spawn_arm(&socket, &args_ref);
@@ -150,15 +226,14 @@ pub(super) fn show_custom_arm_dialog(title: &str) -> Option<(Option<u64>, Option
             if !out.status.success() {
                 return None;
             }
-            let dur_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let duration = if dur_str.is_empty() || dur_str == "0" {
-                Some(0)
-            } else if let Ok(mins) = dur_str.parse::<u64>() {
-                Some(mins.saturating_mul(60))
-            } else {
-                None
-            };
-            Some((duration, None))
+            let dur_str = String::from_utf8_lossy(&out.stdout);
+            match parse_custom_duration_minutes(&dur_str) {
+                Ok(secs) => Some((Some(secs), None)),
+                Err(msg) => {
+                    show_validation_error(title, &msg);
+                    None
+                }
+            }
         }
     } else if Path::new("/usr/bin/zenity").exists() {
         let type_out = Command::new("zenity")
@@ -206,15 +281,14 @@ pub(super) fn show_custom_arm_dialog(title: &str) -> Option<(Option<u64>, Option
             if !out.status.success() {
                 return None;
             }
-            let dur_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let duration = if dur_str.is_empty() || dur_str == "0" {
-                Some(0)
-            } else if let Ok(mins) = dur_str.parse::<u64>() {
-                Some(mins.saturating_mul(60))
-            } else {
-                None
-            };
-            Some((duration, None))
+            let dur_str = String::from_utf8_lossy(&out.stdout);
+            match parse_custom_duration_minutes(&dur_str) {
+                Ok(secs) => Some((Some(secs), None)),
+                Err(msg) => {
+                    show_validation_error(title, &msg);
+                    None
+                }
+            }
         }
     } else {
         send_desktop_notification(
@@ -245,12 +319,11 @@ pub(super) fn send_desktop_notification(summary: &str, body: &str, urgency: &str
 
 pub(super) fn spawn_gui(socket: &Path) {
     let exe = resolve_executable_path();
-    let mut args = Vec::new();
-    if socket != Path::new(crate::rpc::DEFAULT_SOCKET) {
-        args.push("--socket".to_string());
-        args.push(socket.to_string_lossy().into_owned());
-    }
-    args.push("gui".to_string());
+    let args = vec![
+        OsString::from("--socket"),
+        socket.as_os_str().to_os_string(),
+        OsString::from("gui"),
+    ];
 
     let uid = unsafe { libc::getuid() };
     if spawn_user_unit(uid, &exe, &args, "Agent Root Runner Control Center", &[]) {
@@ -268,16 +341,61 @@ pub(super) fn spawn_guardrails(socket: &Path, extra_args: &[&str]) {
 
 pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
     std::thread::spawn(move || {
-        let warning_text = "Enable Dangerous Mode for the active session?\n\n\
+        // Capture the active session identity and revision BEFORE prompting so
+        // the confirmation can never apply to a later re-armed session.
+        let snapshot = match crate::rpc::rpc(
+            &socket,
+            "guardrails_status",
+            Map::new(),
+            Duration::from_secs(3),
+        ) {
+            Ok(resp) if resp.get("error").is_none() => resp["result"].clone(),
+            Ok(resp) => {
+                let msg = resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Unable to query active session.");
+                send_desktop_notification("Agent Root Runner — Dangerous Mode", msg, "critical");
+                return;
+            }
+            Err(e) => {
+                send_desktop_notification(
+                    "Agent Root Runner — Dangerous Mode",
+                    &format!("Cannot query daemon before confirming Dangerous Mode: {e}"),
+                    "critical",
+                );
+                return;
+            }
+        };
+        if snapshot["is_armed"].as_bool() != Some(true) {
+            send_desktop_notification(
+                "Agent Root Runner — Dangerous Mode",
+                "No active ARM session; arm the daemon first.",
+                "normal",
+            );
+            return;
+        }
+        let Some(session_id) = snapshot["session_id"].as_str().map(str::to_string) else {
+            send_desktop_notification(
+                "Agent Root Runner — Dangerous Mode",
+                "Could not determine active session ID.",
+                "critical",
+            );
+            return;
+        };
+        let generation = snapshot["generation"].as_u64().map(|g| g.to_string());
+
+        let warning_text = format!(
+            "Enable Dangerous Mode for session {session_id}?\n\n\
             All 13 OS safety guardrails, environment filters, and child resource limits will be skipped until disarm.\n\
-            Confirm only if you accept full responsibility for agent actions in this session.";
+            Confirm only if you accept full responsibility for agent actions in this session."
+        );
         let confirmed = if Path::new("/usr/bin/kdialog").exists() {
             Command::new("kdialog")
                 .args([
                     "--title",
                     "Agent Root Runner — Dangerous Mode",
                     "--warningyesno",
-                    warning_text,
+                    &warning_text,
                     "--yes-label",
                     "Accept & Enable",
                     "--no-label",
@@ -304,7 +422,12 @@ pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
         };
 
         if confirmed {
-            spawn_guardrails(&socket, &["disable-all", "--accept-risk"]);
+            let mut args = vec!["disable-all", "--accept-risk", "--session-id", &session_id];
+            if let Some(ref rev) = generation {
+                args.push("--generation");
+                args.push(rev.as_str());
+            }
+            spawn_guardrails(&socket, &args);
         }
     });
 }

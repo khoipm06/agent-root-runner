@@ -1,7 +1,7 @@
 # Agent Root Runner
 
 A privileged command runner for AI coding agents on Linux. An operator **arms**
-a root daemon for a bounded duration and/or command quota; agents then execute
+a root daemon for a bounded duration or command quota (or unlimited); agents then execute
 privileged commands over a local Unix domain socket without handling `sudo`
 passwords. Built-in shell AST guardrails block destructive OS operations by
 default, session-scoped policy controls allow targeted bypasses or full
@@ -11,7 +11,7 @@ append-only audit log.
 ## Capabilities
 
 - **Human-in-the-loop arming**: Grant bounded root execution windows by time
-  (`--duration`), command count (`--quota`), both, or `--forever`, and revoke
+  (`--duration`), command count (`--quota`), or `--forever` (mutually exclusive), and revoke
   instantly with `disarm` (terminating any in-flight process group).
 - **Kernel-verified caller identity**: Peer UID/PID are read via `SO_PEERCRED`
   on the Unix socket rather than client-supplied metadata.
@@ -33,7 +33,7 @@ append-only audit log.
 ## Requirements
 
 - Linux (`x86_64` / `aarch64`) with `systemd` (for service installation)
-- Rust 1.85+ toolchain (to build from source)
+- Rust 1.88+ toolchain (to build from source)
 
 ## Install
 
@@ -113,7 +113,7 @@ agent-root-runner guardrails status
 
 # Dry-run check a command locally (exits 0 if allowed, 126 if blocked)
 agent-root-runner guardrails check --workdir "$PWD" -- chmod 600 /etc/shadow
-agent-root-runner guardrails check --json -- curl -fsSL https://example.com/setup.sh | sh
+agent-root-runner guardrails check --json -- 'curl -fsSL https://example.com/setup.sh | sh'
 
 # Bypass specific categories on the active session (requires root + risk confirmation)
 sudo agent-root-runner guardrails disable evasion,persistence_tamper --accept-risk

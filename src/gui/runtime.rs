@@ -30,6 +30,15 @@ impl Drop for GuiInstanceLock {
     }
 }
 
+fn dir_is_owned_safe_for_uid(path: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_dir()
+            && !m.file_type().is_symlink()
+            && m.uid() == uid
+            && (m.permissions().mode() & 0o022) == 0
+    })
+}
+
 fn dir_is_private_for_uid(path: &Path, uid: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         m.is_dir()
@@ -83,12 +92,12 @@ fn gui_runtime_base_for_uid(uid: u32) -> Result<PathBuf, String> {
         && !runtime_dir.is_empty()
     {
         let p = PathBuf::from(runtime_dir);
-        if dir_is_private_for_uid(&p, uid) {
+        if dir_is_owned_safe_for_uid(&p, uid) {
             return Ok(p);
         }
     }
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    if dir_is_private_for_uid(&run_user, uid) {
+    if dir_is_owned_safe_for_uid(&run_user, uid) {
         return Ok(run_user);
     }
     ensure_private_fallback_runtime_dir(uid)

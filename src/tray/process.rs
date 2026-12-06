@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
+use std::fs;
+use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +11,12 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use signal_hook::consts::SIGTERM;
 
+use super::lock::{
+    ValidatedProcHandle, is_lock_held, is_tray_running_for_uid, parse_tray_cmdline,
+    proc_entry_is_tray_for_uid, scan_proc_for_tray_pids_at, tray_lock_path_for_uid,
+};
+#[cfg(test)]
+use super::lock::{is_tray_cmdline, try_acquire_tray_lock_at};
 use crate::installer::{BIN_PATH, resolve_executable_path};
 
 const DESKTOP_ENV_ALLOWLIST: &[&str] = &[
@@ -86,203 +90,6 @@ const ROOT_SESSION_ENV_VARS: &[&str] = &[
     "XDG_SEAT_PATH",
     "XDG_VTNR",
 ];
-
-pub struct TrayLock {
-    _file: std::fs::File,
-}
-
-pub fn tray_lock_path_for_uid(uid: u32) -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
-    {
-        let p = PathBuf::from(&runtime_dir);
-        if uid == unsafe { libc::getuid() } || fs::metadata(&p).is_ok_and(|m| m.uid() == uid) {
-            return p.join("agent-root-runner-tray.lock");
-        }
-    }
-    let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    if run_user.exists() {
-        run_user.join("agent-root-runner-tray.lock")
-    } else {
-        std::env::temp_dir().join(format!("agent-root-runner-tray-{uid}.lock"))
-    }
-}
-
-pub fn try_acquire_tray_lock() -> Result<Option<TrayLock>, String> {
-    let uid = unsafe { libc::getuid() };
-    let path = tray_lock_path_for_uid(uid);
-    try_acquire_tray_lock_at(&path)
-}
-
-pub(crate) fn try_acquire_tray_lock_at(path: &Path) -> Result<Option<TrayLock>, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|e| format!("Cannot open lock file {}: {e}", path.display()))?;
-
-    let fd = file.as_raw_fd();
-    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        let mut f = file;
-        let _ = f.set_len(0);
-        let _ = f.seek(SeekFrom::Start(0));
-        let _ = writeln!(f, "{}", std::process::id());
-        let _ = f.flush();
-        Ok(Some(TrayLock { _file: f }))
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            Ok(None)
-        } else {
-            Err(format!("Failed to lock {}: {err}", path.display()))
-        }
-    }
-}
-
-pub fn is_tray_running_for_uid(uid: u32) -> bool {
-    is_lock_held(&tray_lock_path_for_uid(uid))
-}
-
-pub(crate) fn is_lock_held(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).open(path) else {
-        return false;
-    };
-    let fd = file.as_raw_fd();
-    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        unsafe { libc::flock(fd, libc::LOCK_UN) };
-        false
-    } else {
-        true
-    }
-}
-
-pub(crate) fn is_tray_cmdline(cmdline: &[u8]) -> bool {
-    let mut args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-    while args.last().is_some_and(|s| s.is_empty()) {
-        args.pop();
-    }
-    let Some(&arg0) = args.first() else {
-        return false;
-    };
-    if Path::new(OsStr::from_bytes(arg0)).file_name() != Some(OsStr::new("agent-root-runner")) {
-        return false;
-    }
-
-    let mut i = 1;
-    let mut subcommand: Option<&[u8]> = None;
-    while i < args.len() {
-        let tok = args[i];
-        if tok == b"--" {
-            break;
-        }
-        if tok == b"--socket" {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with(b"--socket=") {
-            i += 1;
-            continue;
-        }
-        if tok.starts_with(b"-") {
-            return false;
-        }
-        subcommand = Some(tok);
-        i += 1;
-        break;
-    }
-    if subcommand != Some(b"tray") {
-        return false;
-    }
-
-    while i < args.len() {
-        let tok = args[i];
-        if tok == b"--socket" {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with(b"--socket=") {
-            i += 1;
-            continue;
-        }
-        if matches!(
-            tok,
-            b"--stop" | b"--status" | b"--json" | b"-h" | b"--help" | b"-V" | b"--version"
-        ) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn proc_status_matches_live_uid(status_text: &str, expected_uid: u32) -> bool {
-    let mut alive = false;
-    let mut uid_matches = false;
-    for line in status_text.lines() {
-        if let Some(rest) = line.strip_prefix("State:") {
-            let state = rest.trim_start();
-            if state.starts_with('Z') || state.starts_with('X') {
-                return false;
-            }
-            alive = true;
-        } else if let Some(rest) = line.strip_prefix("Uid:")
-            && let Some(real_uid) = rest.split_whitespace().next()
-            && real_uid.parse::<u32>().ok() == Some(expected_uid)
-        {
-            uid_matches = true;
-        }
-    }
-    alive && uid_matches
-}
-
-fn proc_entry_is_alive_for_uid(proc_root: &Path, pid: i32, uid: u32, self_pid: i32) -> bool {
-    if pid <= 1 || pid == self_pid {
-        return false;
-    }
-    let dir = proc_root.join(pid.to_string());
-    let Ok(meta) = fs::symlink_metadata(&dir) else {
-        return false;
-    };
-    if meta.uid() != uid {
-        return false;
-    }
-    let Ok(status) = fs::read_to_string(dir.join("status")) else {
-        return false;
-    };
-    proc_status_matches_live_uid(&status, uid)
-}
-
-fn proc_entry_is_tray_for_uid(proc_root: &Path, pid: i32, uid: u32, self_pid: i32) -> bool {
-    proc_entry_is_alive_for_uid(proc_root, pid, uid, self_pid)
-        && fs::read(proc_root.join(pid.to_string()).join("cmdline"))
-            .is_ok_and(|cmdline| is_tray_cmdline(&cmdline))
-}
-
-fn scan_proc_for_tray_pids_at(proc_root: &Path, uid: u32, self_pid: i32) -> Vec<i32> {
-    let mut pids = Vec::new();
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return pids;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if proc_entry_is_tray_for_uid(proc_root, pid, uid, self_pid) {
-            pids.push(pid);
-        }
-    }
-    pids.sort_unstable();
-    pids
-}
 
 pub fn find_tray_pids_for_uid(uid: u32) -> Vec<i32> {
     if uid == 0 {
@@ -362,18 +169,23 @@ pub fn stop_tray() -> Result<i32, String> {
     let Some(pid) = tray_running_pid(uid) else {
         return Err("Tray lock is held, but tray PID could not be resolved.".into());
     };
-    if unsafe { libc::kill(pid, SIGTERM) } != 0 {
-        return Err(format!(
-            "Failed to signal tray process {pid}: {}",
-            io::Error::last_os_error()
-        ));
-    }
     let self_pid = std::process::id() as i32;
+    let Some(handle) = ValidatedProcHandle::open_validated_tray(pid, uid, self_pid) else {
+        if !is_tray_running_for_uid(uid) {
+            println!("Stopped tray indicator (PID {pid}).");
+            return Ok(0);
+        }
+        return Err(format!(
+            "Tray process {pid} could not be validated as a running tray handle."
+        ));
+    };
+    match handle.send_signal(SIGTERM) {
+        Ok(_) => {}
+        Err(e) => return Err(format!("Failed to signal tray process {pid}: {e}")),
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if !is_tray_running_for_uid(uid)
-            && !proc_entry_is_alive_for_uid(Path::new("/proc"), pid, uid, self_pid)
-        {
+        if handle.has_exited() && !is_tray_running_for_uid(uid) {
             println!("Stopped tray indicator (PID {pid}).");
             return Ok(0);
         }
@@ -386,46 +198,58 @@ pub fn stop_tray_for_uid(uid: u32) -> Result<bool, String> {
     if uid == 0 {
         return Ok(false);
     }
-    let mut targets = BTreeSet::new();
+    let self_pid = std::process::id() as i32;
+    let mut candidate_pids = BTreeSet::new();
     if let Some(pid) = tray_running_pid(uid) {
-        targets.insert(pid);
+        candidate_pids.insert(pid);
     }
     for pid in find_tray_pids_for_uid(uid) {
-        targets.insert(pid);
+        candidate_pids.insert(pid);
     }
-    if targets.is_empty() {
+    let handles: Vec<ValidatedProcHandle> = candidate_pids
+        .into_iter()
+        .filter_map(|pid| ValidatedProcHandle::open_validated_tray(pid, uid, self_pid))
+        .collect();
+    if handles.is_empty() {
+        if is_tray_running_for_uid(uid) {
+            return Err("Tray lock is held by an unrecognized or unresolvable process.".into());
+        }
         return Ok(false);
     }
 
-    for &pid in &targets {
-        let _ = unsafe { libc::kill(pid, SIGTERM) };
+    for handle in &handles {
+        let _ = handle.send_signal(SIGTERM);
     }
 
-    let self_pid = std::process::id() as i32;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        let any_alive = targets
-            .iter()
-            .any(|&pid| proc_entry_is_alive_for_uid(Path::new("/proc"), pid, uid, self_pid));
-        if !any_alive && !is_tray_running_for_uid(uid) {
+        let all_exited = handles.iter().all(ValidatedProcHandle::has_exited);
+        if all_exited && !is_tray_running_for_uid(uid) {
             return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    for &pid in &targets {
-        if proc_entry_is_tray_for_uid(Path::new("/proc"), pid, uid, self_pid) {
-            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+    for handle in &handles {
+        if !handle.has_exited() {
+            let _ = handle.send_signal(libc::SIGKILL);
         }
     }
-    let hard_deadline = Instant::now() + Duration::from_millis(250);
+    let hard_deadline = Instant::now() + Duration::from_millis(750);
     while Instant::now() < hard_deadline {
-        if !is_tray_running_for_uid(uid) {
-            break;
+        let all_exited = handles.iter().all(ValidatedProcHandle::has_exited);
+        if all_exited && !is_tray_running_for_uid(uid) {
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(true)
+    Err("Previous tray process did not exit or release its lock within timeout.".into())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayRestartContext {
+    pub env: Vec<(String, String)>,
+    pub socket_arg: Option<OsString>,
 }
 
 fn parse_desktop_environ(raw: &[u8]) -> Vec<(String, String)> {
@@ -444,15 +268,19 @@ fn parse_desktop_environ(raw: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-pub fn capture_tray_env_for_uid(uid: u32) -> Vec<(String, String)> {
+pub fn capture_tray_restart_context_for_uid(uid: u32) -> TrayRestartContext {
     let pid = tray_running_pid(uid).or_else(|| find_tray_pids_for_uid(uid).into_iter().next());
     let Some(pid) = pid else {
-        return Vec::new();
+        return TrayRestartContext::default();
     };
-    let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) else {
-        return Vec::new();
-    };
-    parse_desktop_environ(&raw)
+    let env = fs::read(format!("/proc/{pid}/environ"))
+        .map(|raw| parse_desktop_environ(&raw))
+        .unwrap_or_default();
+    let socket_arg = fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .and_then(|raw| parse_tray_cmdline(&raw))
+        .flatten();
+    TrayRestartContext { env, socket_arg }
 }
 
 struct UserPasswd {
@@ -568,7 +396,7 @@ pub(crate) fn has_custom_runtime_dir_override(
 
 pub(crate) fn build_systemd_user_run_args(
     exe: &Path,
-    args: &[String],
+    args: &[OsString],
     description: &str,
     extra_env: &[(String, String)],
     env_socket: Option<&str>,
@@ -610,7 +438,7 @@ pub(crate) fn build_systemd_user_run_args(
     out.push(OsString::from("--"));
     out.push(exe.as_os_str().to_os_string());
     for arg in args {
-        out.push(OsString::from(arg));
+        out.push(arg.clone());
     }
     out
 }
@@ -623,7 +451,7 @@ pub(crate) fn build_systemd_user_run_args(
 pub(crate) fn spawn_user_unit(
     target_uid: u32,
     exe: &Path,
-    args: &[String],
+    args: &[OsString],
     description: &str,
     extra_env: &[(String, String)],
 ) -> bool {
@@ -750,14 +578,28 @@ pub(crate) fn spawn_user_unit(
     }
 }
 
-pub fn spawn_tray_for_uid(target_uid: u32, exe: &Path, extra_env: &[(String, String)]) {
+pub fn spawn_tray_for_uid_with_socket(
+    target_uid: u32,
+    exe: &Path,
+    extra_env: &[(String, String)],
+    socket_arg: Option<&OsStr>,
+) {
     if target_uid == 0 {
         return;
     }
+    let mut tray_args = Vec::new();
+    if let Some(sock) = socket_arg
+        && !sock.is_empty()
+    {
+        tray_args.push(OsString::from("--socket"));
+        tray_args.push(sock.to_os_string());
+    }
+    tray_args.push(OsString::from("tray"));
+
     if spawn_user_unit(
         target_uid,
         exe,
-        &["tray".to_string()],
+        &tray_args,
         "Agent Root Runner System Tray",
         extra_env,
     ) {
@@ -765,7 +607,7 @@ pub fn spawn_tray_for_uid(target_uid: u32, exe: &Path, extra_env: &[(String, Str
     }
 
     let mut cmd = Command::new(exe);
-    cmd.arg("tray")
+    cmd.args(&tray_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -889,39 +731,67 @@ pub fn ensure_tray_running_with_exe(exe: &Path) {
         return;
     }
 
-    spawn_tray_for_uid(target_uid, exe, &[]);
+    spawn_tray_for_uid_with_socket(target_uid, exe, &[], None);
 }
 
 pub fn ensure_tray_running() {
     ensure_tray_running_with_exe(&resolve_executable_path());
 }
 
-pub fn restart_tray_for_uid(target_uid: u32, preserved_env: &[(String, String)]) {
+pub fn restart_tray_for_uid(
+    target_uid: u32,
+    preserved: &TrayRestartContext,
+) -> Result<bool, String> {
     if target_uid == 0 {
-        return;
+        return Ok(false);
     }
-    let captured = if preserved_env.is_empty() {
-        capture_tray_env_for_uid(target_uid)
+    let captured = if preserved.env.is_empty() && preserved.socket_arg.is_none() {
+        capture_tray_restart_context_for_uid(target_uid)
     } else {
-        preserved_env.to_vec()
+        preserved.clone()
     };
-    let _ = stop_tray_for_uid(target_uid);
-    spawn_tray_for_uid(target_uid, Path::new(BIN_PATH), &captured);
+    let mut old_pids = BTreeSet::new();
+    if let Some(pid) = tray_running_pid(target_uid) {
+        old_pids.insert(pid);
+    }
+    for pid in find_tray_pids_for_uid(target_uid) {
+        old_pids.insert(pid);
+    }
+
+    stop_tray_for_uid(target_uid)?;
+    spawn_tray_for_uid_with_socket(
+        target_uid,
+        Path::new(BIN_PATH),
+        &captured.env,
+        captured.socket_arg.as_deref(),
+    );
 
     let custom_lock = captured
+        .env
         .iter()
         .find(|(k, _)| k == "XDG_RUNTIME_DIR")
         .map(|(_, v)| PathBuf::from(v))
-        .filter(|p| fs::metadata(p).is_ok_and(|m| m.uid() == target_uid))
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == target_uid))
         .map(|p| p.join("agent-root-runner-tray.lock"));
+    let default_lock = tray_lock_path_for_uid(target_uid);
+    let self_pid = std::process::id() as i32;
 
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if is_tray_running_for_uid(target_uid) || custom_lock.as_deref().is_some_and(is_lock_held) {
-            break;
+        let new_pid = resolve_tray_pid_at(&default_lock, Path::new("/proc"), target_uid, self_pid)
+            .or_else(|| {
+                custom_lock
+                    .as_deref()
+                    .and_then(|p| resolve_tray_pid_at(p, Path::new("/proc"), target_uid, self_pid))
+            });
+        if let Some(pid) = new_pid
+            && !old_pids.contains(&pid)
+        {
+            return Ok(true);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
     }
+    Err("Replacement tray indicator did not register and acquire its lock within timeout.".into())
 }
 
 #[cfg(test)]

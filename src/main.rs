@@ -124,9 +124,16 @@ enum Commands {
     Install {
         #[arg(
             long,
+            conflicts_with = "completions_only",
             help = "Also install shell completions for bash, zsh, and fish to system directories"
         )]
         completions: bool,
+        #[arg(
+            long,
+            conflicts_with = "completions",
+            help = "Install only shell completions without reinstalling system files or restarting the daemon"
+        )]
+        completions_only: bool,
     },
     #[command(about = "Uninstall daemon systemd unit, autostart tray, binary, and optional logs")]
     Uninstall {
@@ -275,7 +282,16 @@ fn run() -> Result<i32, String> {
             cli_guardrails::guardrails_cli(cli.socket.as_deref(), action)
         }
         Commands::Gui { tab } => gui::run_gui(cli.socket.as_deref(), tab),
-        Commands::Install { completions } => installer::install(completions),
+        Commands::Install {
+            completions,
+            completions_only,
+        } => {
+            if completions_only {
+                installer::install_completions_only()
+            } else {
+                installer::install(completions)
+            }
+        }
         Commands::Uninstall { purge } => installer::uninstall(purge),
         Commands::Completion { shell } => {
             installer::print_completions(shell);
@@ -298,7 +314,7 @@ fn run() -> Result<i32, String> {
             } else if status {
                 tray::print_tray_status(json)
             } else {
-                tray::run_tray(&resolve_socket(cli.socket.as_deref()))
+                tray::run_tray(cli.socket.as_deref())
             }
         }
     }

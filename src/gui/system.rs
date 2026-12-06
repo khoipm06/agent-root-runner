@@ -54,12 +54,18 @@ pub struct SystemTabState {
     pub purge_logs_on_uninstall: bool,
 }
 
-pub fn user_autostart_entry_path(home: &Path) -> PathBuf {
-    home.join(".config/autostart/agent-root-runner-tray.desktop")
+pub fn user_autostart_entry_path_with_xdg(
+    home: &Path,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    crate::installer::resolve_user_autostart_entry_path(home, xdg_config_home)
 }
 
-pub fn is_user_autostart_enabled(home: &Path) -> bool {
-    let user_entry = user_autostart_entry_path(home);
+pub fn is_user_autostart_enabled_with_xdg(
+    home: &Path,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+) -> bool {
+    let user_entry = user_autostart_entry_path_with_xdg(home, xdg_config_home);
     if let Ok(txt) = fs::read_to_string(&user_entry) {
         return !txt
             .lines()
@@ -68,16 +74,28 @@ pub fn is_user_autostart_enabled(home: &Path) -> bool {
     Path::new(AUTOSTART_PATH).exists()
 }
 
-pub fn set_user_autostart_enabled(home: &Path, enabled: bool) -> Result<(), String> {
-    set_user_autostart_enabled_with_system(home, enabled, Path::new(AUTOSTART_PATH).exists())
+pub fn is_user_autostart_enabled(home: &Path) -> bool {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    is_user_autostart_enabled_with_xdg(home, xdg.as_deref())
 }
 
-pub(crate) fn set_user_autostart_enabled_with_system(
+pub fn set_user_autostart_enabled(home: &Path, enabled: bool) -> Result<(), String> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    set_user_autostart_enabled_with_xdg_and_system(
+        home,
+        xdg.as_deref(),
+        enabled,
+        Path::new(AUTOSTART_PATH).exists(),
+    )
+}
+
+pub(crate) fn set_user_autostart_enabled_with_xdg_and_system(
     home: &Path,
+    xdg_config_home: Option<&std::ffi::OsStr>,
     enabled: bool,
     system_autostart_exists: bool,
 ) -> Result<(), String> {
-    let entry = user_autostart_entry_path(home);
+    let entry = user_autostart_entry_path_with_xdg(home, xdg_config_home);
     if enabled && system_autostart_exists {
         if entry.exists() {
             fs::remove_file(&entry)
@@ -490,8 +508,8 @@ impl ControlCenterApp {
                 }
                 if secondary_button(ui, "Install Shell Completions", !is_busy) {
                     self.run_install_command(
-                        vec!["install".into(), "--completions".into()],
-                        "Installed system files and shell completions.",
+                        vec!["install".into(), "--completions-only".into()],
+                        "Installed shell completions.",
                         ui.ctx().clone(),
                     );
                 }
@@ -687,23 +705,51 @@ mod tests {
 
     #[test]
     fn xdg_autostart_toggle_writes_and_clears_hidden_flag() {
-        let home = std::env::temp_dir().join(format!("arr-autostart-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("arr-autostart-{}", uuid::Uuid::new_v4()));
+        let home = dir.join("home");
+        let custom_xdg = dir.join("custom-xdg-config");
         std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&custom_xdg).unwrap();
 
-        set_user_autostart_enabled_with_system(&home, false, false).unwrap();
-        assert!(!is_user_autostart_enabled(&home));
-        let disabled_txt = std::fs::read_to_string(user_autostart_entry_path(&home)).unwrap();
+        // Default path under HOME/.config when XDG_CONFIG_HOME is unset.
+        set_user_autostart_enabled_with_xdg_and_system(&home, None, false, false).unwrap();
+        assert!(!is_user_autostart_enabled_with_xdg(&home, None));
+        let disabled_txt =
+            std::fs::read_to_string(user_autostart_entry_path_with_xdg(&home, None)).unwrap();
         assert!(disabled_txt.contains("Hidden=true"));
 
-        set_user_autostart_enabled_with_system(&home, true, false).unwrap();
-        assert!(is_user_autostart_enabled(&home));
-        let enabled_txt = std::fs::read_to_string(user_autostart_entry_path(&home)).unwrap();
+        set_user_autostart_enabled_with_xdg_and_system(&home, None, true, false).unwrap();
+        assert!(is_user_autostart_enabled_with_xdg(&home, None));
+        let enabled_txt =
+            std::fs::read_to_string(user_autostart_entry_path_with_xdg(&home, None)).unwrap();
         assert!(!enabled_txt.contains("Hidden=true"));
 
         // When system autostart exists, enabling removes the per-user shadowing copy cleanly.
-        set_user_autostart_enabled_with_system(&home, true, true).unwrap();
-        assert!(!user_autostart_entry_path(&home).exists());
+        set_user_autostart_enabled_with_xdg_and_system(&home, None, true, true).unwrap();
+        assert!(!user_autostart_entry_path_with_xdg(&home, None).exists());
 
-        let _ = std::fs::remove_dir_all(&home);
+        // Non-empty absolute XDG_CONFIG_HOME redirects both enable and disable away from HOME/.config.
+        let xdg_os = Some(custom_xdg.as_os_str());
+        let expected_xdg_entry = custom_xdg.join("autostart/agent-root-runner-tray.desktop");
+        set_user_autostart_enabled_with_xdg_and_system(&home, xdg_os, false, false).unwrap();
+        assert!(expected_xdg_entry.exists());
+        assert!(!user_autostart_entry_path_with_xdg(&home, None).exists());
+        assert!(!is_user_autostart_enabled_with_xdg(&home, xdg_os));
+
+        set_user_autostart_enabled_with_xdg_and_system(&home, xdg_os, true, false).unwrap();
+        assert!(is_user_autostart_enabled_with_xdg(&home, xdg_os));
+        assert!(
+            !std::fs::read_to_string(&expected_xdg_entry)
+                .unwrap()
+                .contains("Hidden=true")
+        );
+
+        // Relative XDG_CONFIG_HOME falls back to HOME/.config per XDG Base Directory spec.
+        assert_eq!(
+            user_autostart_entry_path_with_xdg(&home, Some(std::ffi::OsStr::new("relative/cfg"))),
+            home.join(".config/autostart/agent-root-runner-tray.desktop")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

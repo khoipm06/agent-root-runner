@@ -250,6 +250,16 @@ pub fn install_shell_completions() -> Result<(), String> {
     Ok(())
 }
 
+pub fn install_completions_only() -> Result<i32, String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("install --completions-only requires root. Run with sudo.".into());
+    }
+    install_shell_completions()?;
+    let legacy_comp: Vec<&Path> = LEGACY_COMPLETION_PATHS.iter().map(Path::new).collect();
+    remove_legacy_completions_at(&legacy_comp);
+    Ok(0)
+}
+
 pub fn install(completions: bool) -> Result<i32, String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("install requires root. Run with sudo.".into());
@@ -258,10 +268,10 @@ pub fn install(completions: bool) -> Result<i32, String> {
     let tray_was_running = invoker
         .as_ref()
         .is_some_and(|u| crate::tray::has_running_tray_for_uid(u.uid));
-    let preserved_tray_env = invoker
+    let preserved_tray_ctx = invoker
         .as_ref()
         .filter(|_| tray_was_running)
-        .map(|u| crate::tray::capture_tray_env_for_uid(u.uid))
+        .map(|u| crate::tray::capture_tray_restart_context_for_uid(u.uid))
         .unwrap_or_default();
 
     let raw_exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -316,7 +326,15 @@ pub fn install(completions: bool) -> Result<i32, String> {
     println!("Installed desktop application entry: {APP_DESKTOP_PATH}");
 
     if let Some(ref invoker) = invoker {
-        if let Some(user_entry) = user_owned_autostart_entry(&invoker.home, invoker.uid) {
+        let xdg_cfg = preserved_tray_ctx
+            .env
+            .iter()
+            .find(|(k, _)| k == "XDG_CONFIG_HOME")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"));
+        if let Some(user_entry) =
+            user_owned_autostart_entry_with_xdg(&invoker.home, xdg_cfg.as_deref(), invoker.uid)
+        {
             match refresh_user_autostart_entry(&user_entry, invoker.uid, invoker.gid) {
                 Ok(()) => println!(
                     "Refreshed shadowing per-user autostart entry: {}",
@@ -345,7 +363,7 @@ pub fn install(completions: bool) -> Result<i32, String> {
     }
     remove_legacy_completions_at(&legacy_comp);
 
-    let _ = fs::remove_dir_all("/etc/agent-root-runner");
+    let _ = fs::remove_dir("/etc/agent-root-runner");
     let _ = fs::remove_dir_all("/usr/local/lib/agent-root-runner");
     let _ = systemctl(&["daemon-reload"]);
     let _ = systemctl(&["reset-failed", "agent-root-runner.service"]);
@@ -364,8 +382,11 @@ pub fn install(completions: bool) -> Result<i32, String> {
     if let Some(ref invoker) = invoker
         && (tray_was_running || crate::tray::has_running_tray_for_uid(invoker.uid))
     {
-        crate::tray::restart_tray_for_uid(invoker.uid, &preserved_tray_env);
-        println!("Restarted user system tray indicator.");
+        match crate::tray::restart_tray_for_uid(invoker.uid, &preserved_tray_ctx) {
+            Ok(true) => println!("Restarted user system tray indicator."),
+            Ok(false) => {}
+            Err(e) => eprintln!("Warning: could not restart user system tray indicator: {e}"),
+        }
     }
     Ok(0)
 }
@@ -375,13 +396,28 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
         return Err("uninstall requires root. Run with sudo.".into());
     }
     let _ = systemctl(&["stop", "agent-root-runner.service"]);
+    if systemctl(&["is-active", "--quiet", "agent-root-runner.service"]) == 0 {
+        return Err(
+            "agent-root-runner.service is still active after stop; leaving installed files intact so you can retry."
+                .into(),
+        );
+    }
     let _ = systemctl(&["disable", "agent-root-runner.service"]);
 
     let invoker = invoking_user_info();
-    if let Some(ref invoker) = invoker
-        && crate::tray::stop_tray_for_uid(invoker.uid).unwrap_or(false)
-    {
-        println!("Stopped user system tray indicator.");
+    let captured_xdg = invoker.as_ref().and_then(|u| {
+        crate::tray::capture_tray_restart_context_for_uid(u.uid)
+            .env
+            .into_iter()
+            .find(|(k, _)| k == "XDG_CONFIG_HOME")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+    });
+    if let Some(ref invoker) = invoker {
+        match crate::tray::stop_tray_for_uid(invoker.uid) {
+            Ok(true) => println!("Stopped user system tray indicator."),
+            Ok(false) => {}
+            Err(e) => eprintln!("Warning: could not confirm tray indicator stopped: {e}"),
+        }
     }
 
     remove_temp_entry(Path::new(BIN_TMP_PATH));
@@ -409,17 +445,20 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
 
     refresh_desktop_database();
 
-    if let Some(ref invoker) = invoker
-        && let Some(user_entry) = user_owned_autostart_entry(&invoker.home, invoker.uid)
-        && fs::remove_file(&user_entry).is_ok()
-    {
-        println!("Removed: {}", user_entry.display());
+    if let Some(ref invoker) = invoker {
+        let xdg_cfg = captured_xdg.or_else(|| std::env::var_os("XDG_CONFIG_HOME"));
+        if let Some(user_entry) =
+            user_owned_autostart_entry_with_xdg(&invoker.home, xdg_cfg.as_deref(), invoker.uid)
+            && fs::remove_file(&user_entry).is_ok()
+        {
+            println!("Removed: {}", user_entry.display());
+        }
     }
 
     let _ = systemctl(&["daemon-reload"]);
     let _ = systemctl(&["reset-failed", "agent-root-runner.service"]);
     let _ = fs::remove_dir("/run/agent-root-runner");
-    let _ = fs::remove_dir_all("/etc/agent-root-runner");
+    let _ = fs::remove_dir("/etc/agent-root-runner");
     let _ = fs::remove_dir_all("/usr/local/lib/agent-root-runner");
 
     if purge {
@@ -521,14 +560,35 @@ fn render_user_autostart_entry(existing: Option<&str>) -> String {
     }
 }
 
+pub fn resolve_xdg_config_dir(home: &Path, xdg_config_home: Option<&OsStr>) -> PathBuf {
+    match xdg_config_home {
+        Some(raw) if !raw.is_empty() && Path::new(raw).is_absolute() => PathBuf::from(raw),
+        _ => home.join(".config"),
+    }
+}
+
+pub fn resolve_user_autostart_entry_path(home: &Path, xdg_config_home: Option<&OsStr>) -> PathBuf {
+    resolve_xdg_config_dir(home, xdg_config_home).join("autostart/agent-root-runner-tray.desktop")
+}
+
 fn is_owned_real_dir(path: &Path, uid: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid)
 }
 
+#[cfg(test)]
 fn user_owned_autostart_entry(home: &Path, uid: u32) -> Option<PathBuf> {
-    let config_dir = home.join(".config");
+    user_owned_autostart_entry_with_xdg(home, None, uid)
+}
+
+fn user_owned_autostart_entry_with_xdg(
+    home: &Path,
+    xdg_config_home: Option<&OsStr>,
+    uid: u32,
+) -> Option<PathBuf> {
+    let config_dir = resolve_xdg_config_dir(home, xdg_config_home);
     let autostart_dir = config_dir.join("autostart");
-    if !is_owned_real_dir(home, uid)
+    let using_default_home = config_dir == home.join(".config");
+    if (using_default_home && !is_owned_real_dir(home, uid))
         || !is_owned_real_dir(&config_dir, uid)
         || !is_owned_real_dir(&autostart_dir, uid)
     {
