@@ -183,7 +183,7 @@ pub fn export_filtered_jsonl(entries: &[&AuditEntry], dest: &Path) -> Result<usi
         .write(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(dest)
         .map_err(fail)?;
     let meta = file.metadata().map_err(fail)?;
@@ -915,6 +915,19 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600, "audit export must be owner-only (0600)");
+            // Pre-existing wider-mode file must have contents replaced and mode tightened to 0600.
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(export_filtered_jsonl(&[&e[0]], &tmp).unwrap(), 1);
+            assert_eq!(std::fs::read_to_string(&tmp).unwrap().lines().count(), 1);
+            let tightened = std::fs::symlink_metadata(&tmp)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                tightened, 0o600,
+                "existing export must be tightened to 0600"
+            );
         }
         let _ = std::fs::remove_file(&tmp);
     }

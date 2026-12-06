@@ -18,6 +18,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use logs::LogsTabState;
+pub(crate) use runtime::{
+    ArmLimitMode, DaemonSnapshot, PendingRiskyAction, StatusNotice, WorkerFeedback,
+};
 use runtime::{
     GuiInstanceLock, PrivilegedAuthHandle, build_rpc_arm_params, gui_lock_and_focus_paths,
     poll_daemon_loop, run_root_cli, try_acquire_gui_lock_at,
@@ -76,126 +79,6 @@ impl ActiveTab {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DaemonSnapshot {
-    pub(crate) online: bool,
-    pub(crate) socket_path: Option<PathBuf>,
-    pub(crate) error: Option<String>,
-    pub(crate) version: String,
-    pub(crate) daemon_pid: Option<u64>,
-    pub(crate) uptime_sec_display: u64,
-    pub(crate) armed: bool,
-    pub(crate) forever: bool,
-    pub(crate) session_id: Option<String>,
-    pub(crate) remaining_sec_display: Option<u64>,
-    pub(crate) duration_seconds: Option<u64>,
-    pub(crate) quota_limit: Option<u64>,
-    pub(crate) quota_remaining: Option<u64>,
-    pub(crate) commands_executed: u64,
-    pub(crate) lifetime_commands: u64,
-    pub(crate) policy_known: bool,
-    pub(crate) policy_generation: Option<u64>,
-    pub(crate) danger_mode: bool,
-    pub(crate) partial_bypass: bool,
-    pub(crate) disabled_categories: BTreeSet<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArmLimitMode {
-    DurationOnly,
-    QuotaOnly,
-    Forever,
-}
-
-#[derive(Clone)]
-pub(crate) enum PendingRiskyAction {
-    Arm {
-        extra_args: Vec<String>,
-        danger_mode: bool,
-        disabled: BTreeSet<String>,
-    },
-    UpdateGuardrails {
-        danger_mode: bool,
-        disabled: BTreeSet<String>,
-        expected_session_id: Option<String>,
-        expected_generation: Option<u64>,
-    },
-}
-
-pub(crate) const NOTICE_INFO_TTL: Duration = Duration::from_secs(4);
-pub(crate) const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
-
-#[derive(Clone, Debug)]
-pub(crate) struct StatusNotice {
-    pub(crate) text: String,
-    pub(crate) is_err: bool,
-    pub(crate) expires_at: Instant,
-}
-
-impl StatusNotice {
-    pub(crate) fn new(text: impl Into<String>, is_err: bool) -> Self {
-        let ttl = if is_err {
-            NOTICE_ERROR_TTL
-        } else {
-            NOTICE_INFO_TTL
-        };
-        Self::with_ttl(text, is_err, Instant::now(), ttl)
-    }
-
-    pub(crate) fn with_ttl(
-        text: impl Into<String>,
-        is_err: bool,
-        now: Instant,
-        ttl: Duration,
-    ) -> Self {
-        let cleaned = runtime::collapse_whitespace_single_line(&text.into());
-        Self {
-            text: cleaned,
-            is_err,
-            expires_at: now + ttl,
-        }
-    }
-
-    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
-        self.expires_at
-            .checked_duration_since(now)
-            .filter(|d| !d.is_zero())
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct WorkerFeedback {
-    pub(crate) busy: bool,
-    pub(crate) busy_label: Option<String>,
-    pub(crate) status_msg: Option<StatusNotice>,
-    pub(crate) focus_requested: Option<Option<ActiveTab>>,
-    pub(crate) clear_guardrail_dirty: bool,
-}
-
-impl WorkerFeedback {
-    pub(crate) fn set_notice(&mut self, text: impl Into<String>, is_err: bool) {
-        self.status_msg = Some(StatusNotice::new(text, is_err));
-    }
-
-    pub(crate) fn try_begin_privileged(&mut self, label: impl Into<String>) -> bool {
-        if self.busy {
-            return false;
-        }
-        self.busy = true;
-        self.busy_label = Some(label.into());
-        self.status_msg = None;
-        true
-    }
-
-    pub(crate) fn finish_privileged(&mut self, msg: Option<(String, bool)>) {
-        self.busy = false;
-        self.busy_label = None;
-        if let Some((text, is_err)) = msg {
-            self.set_notice(text, is_err);
-        }
-    }
-}
-
 pub(crate) struct ControlCenterApp {
     pub(crate) egui_ctx: egui::Context,
     pub(crate) socket: PathBuf,
@@ -206,6 +89,7 @@ pub(crate) struct ControlCenterApp {
     _instance_lock: GuiInstanceLock,
 
     pub(crate) active_tab: ActiveTab,
+    last_synced_socket: PathBuf,
     last_synced_session: Option<String>,
     last_synced_armed: bool,
 
@@ -217,6 +101,7 @@ pub(crate) struct ControlCenterApp {
 
     pub(crate) staged_danger_mode: bool,
     pub(crate) staged_disabled: BTreeSet<String>,
+    pub(crate) staged_policy_generation: Option<u64>,
     pub(crate) guardrail_edits_dirty: bool,
     pub(crate) guardrail_search: String,
     pub(crate) guardrail_bypassed_only: bool,
@@ -296,6 +181,7 @@ pub fn run_gui(
 
             Ok(Box::new(ControlCenterApp {
                 egui_ctx: cc.egui_ctx.clone(),
+                last_synced_socket: sock_for_app.clone(),
                 socket: sock_for_app,
                 snapshot: snap_clone,
                 feedback: fb_clone,
@@ -312,6 +198,7 @@ pub fn run_gui(
                 extend_quota: 10,
                 staged_danger_mode: false,
                 staged_disabled: BTreeSet::new(),
+                staged_policy_generation: None,
                 guardrail_edits_dirty: false,
                 guardrail_search: String::new(),
                 guardrail_bypassed_only: false,
@@ -349,19 +236,31 @@ impl eframe::App for ControlCenterApp {
             self.socket = discovered.clone();
         }
 
-        if let Some(PendingRiskyAction::UpdateGuardrails {
-            expected_session_id,
-            ..
-        }) = &self.pending_risky
-            && (!snap.armed || snap.session_id != *expected_session_id)
-        {
+        let cancel_msg: Option<&'static str> = match &self.pending_risky {
+            Some(PendingRiskyAction::Arm { target_socket, .. })
+                if self.socket != *target_socket =>
+            {
+                Some("Daemon socket changed; cancelled pending ARM confirmation.")
+            }
+            Some(PendingRiskyAction::UpdateGuardrails {
+                target_socket,
+                expected_session_id,
+                expected_generation,
+                ..
+            }) if self.socket != *target_socket
+                || !snap.armed
+                || snap.session_id.as_deref() != Some(expected_session_id.as_str())
+                || (snap.policy_known && snap.policy_generation != Some(*expected_generation)) =>
+            {
+                Some("Active session or guardrail policy changed; cancelled pending confirmation.")
+            }
+            _ => None,
+        };
+        if let Some(msg) = cancel_msg {
             self.pending_risky = None;
             self.risk_acknowledged_checkbox = false;
             if let Ok(mut fb) = self.feedback.lock() {
-                fb.set_notice(
-                    "Active session changed; cancelled pending guardrail confirmation.",
-                    true,
-                );
+                fb.set_notice(msg, true);
             }
         }
 
@@ -369,23 +268,33 @@ impl eframe::App for ControlCenterApp {
             self.disarm_immediately();
         }
 
-        if snap.armed != self.last_synced_armed || snap.session_id != self.last_synced_session {
-            if snap.armed {
-                if snap.policy_known {
-                    self.staged_danger_mode = snap.danger_mode;
-                    self.staged_disabled = snap.disabled_categories.clone();
-                    self.guardrail_edits_dirty = false;
-                }
-            } else if self.last_synced_armed && !snap.armed {
+        if snap.armed != self.last_synced_armed
+            || snap.session_id != self.last_synced_session
+            || self.socket != self.last_synced_socket
+        {
+            // Always discard any prior session's draft when arm state, session,
+            // or daemon socket changes so stale bypasses can never carry over.
+            self.guardrail_edits_dirty = false;
+            if snap.armed && snap.policy_known {
+                self.staged_danger_mode = snap.danger_mode;
+                self.staged_disabled = snap.disabled_categories.clone();
+                self.staged_policy_generation = snap.policy_generation;
+            } else {
                 self.staged_danger_mode = false;
                 self.staged_disabled.clear();
-                self.guardrail_edits_dirty = false;
+                self.staged_policy_generation = None;
             }
             self.last_synced_armed = snap.armed;
             self.last_synced_session = snap.session_id.clone();
-        } else if snap.armed && snap.policy_known && !self.guardrail_edits_dirty {
+            self.last_synced_socket = self.socket.clone();
+        } else if snap.armed
+            && snap.policy_known
+            && (!self.guardrail_edits_dirty || self.staged_policy_generation.is_none())
+        {
             self.staged_danger_mode = snap.danger_mode;
             self.staged_disabled = snap.disabled_categories.clone();
+            self.staged_policy_generation = snap.policy_generation;
+            self.guardrail_edits_dirty = false;
         }
 
         egui::TopBottomPanel::top("header_panel")
@@ -681,6 +590,7 @@ impl ControlCenterApp {
         if self.staged_danger_mode || !self.staged_disabled.is_empty() {
             self.risk_acknowledged_checkbox = false;
             self.pending_risky = Some(PendingRiskyAction::Arm {
+                target_socket: self.socket.clone(),
                 extra_args: base_args,
                 danger_mode: self.staged_danger_mode,
                 disabled: self.staged_disabled.clone(),
@@ -736,21 +646,54 @@ impl ControlCenterApp {
         );
     }
 
-    pub(crate) fn request_guardrails_update(&mut self) {
-        if self.staged_danger_mode || !self.staged_disabled.is_empty() {
-            let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
-            if !snap.armed || snap.session_id.is_none() {
-                if let Ok(mut fb) = self.feedback.lock() {
-                    fb.set_notice("No active ARM session to update guardrails.", true);
-                }
-                return;
+    pub(crate) fn request_guardrails_update(&mut self, frame_snap: &DaemonSnapshot) {
+        if !frame_snap.armed || !frame_snap.policy_known {
+            if let Ok(mut fb) = self.feedback.lock() {
+                fb.set_notice(
+                    "Guardrail policy state is unavailable; refresh before updating guardrails.",
+                    true,
+                );
             }
+            return;
+        }
+        let (Some(expected_sid), Some(expected_gen)) =
+            (frame_snap.session_id.clone(), self.staged_policy_generation)
+        else {
+            if let Ok(mut fb) = self.feedback.lock() {
+                fb.set_notice(
+                    "Guardrail policy revision is unavailable; refresh before updating guardrails.",
+                    true,
+                );
+            }
+            return;
+        };
+        let target_socket = frame_snap
+            .socket_path
+            .clone()
+            .unwrap_or_else(|| self.socket.clone());
+        let latest = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+        let latest_socket = latest.socket_path.as_deref().unwrap_or(&self.socket);
+        if !latest.armed
+            || latest_socket != target_socket.as_path()
+            || latest.session_id.as_deref() != Some(expected_sid.as_str())
+            || (latest.policy_known && latest.policy_generation != Some(expected_gen))
+        {
+            if let Ok(mut fb) = self.feedback.lock() {
+                fb.set_notice(
+                    "Active session or guardrail policy changed; review the updated session before applying.",
+                    true,
+                );
+            }
+            return;
+        }
+        if self.staged_danger_mode || !self.staged_disabled.is_empty() {
             self.risk_acknowledged_checkbox = false;
             self.pending_risky = Some(PendingRiskyAction::UpdateGuardrails {
+                target_socket,
                 danger_mode: self.staged_danger_mode,
                 disabled: self.staged_disabled.clone(),
-                expected_session_id: snap.session_id,
-                expected_generation: snap.policy_generation,
+                expected_session_id: expected_sid,
+                expected_generation: expected_gen,
             });
         } else {
             self.reset_guardrails_now();
@@ -760,6 +703,7 @@ impl ControlCenterApp {
     pub(crate) fn execute_confirmed_risky_action(&mut self, action: PendingRiskyAction) {
         match action {
             PendingRiskyAction::Arm {
+                target_socket,
                 extra_args,
                 danger_mode,
                 disabled,
@@ -775,7 +719,8 @@ impl ControlCenterApp {
                     cmd.push(joined.join(","));
                 }
                 cmd.push("--accept-risk".into());
-                self.run_management_action_inner(
+                self.run_management_action_on_socket(
+                    target_socket,
                     Some(("arm", rpc_params)),
                     cmd,
                     "Authorizing armed session...",
@@ -784,6 +729,7 @@ impl ControlCenterApp {
                 );
             }
             PendingRiskyAction::UpdateGuardrails {
+                target_socket,
                 danger_mode,
                 disabled,
                 expected_session_id,
@@ -794,12 +740,8 @@ impl ControlCenterApp {
                 rpc_params.insert("disable_all".into(), json!(danger_mode));
                 rpc_params.insert("disabled_categories".into(), json!(list));
                 rpc_params.insert("acknowledge_risk".into(), json!(true));
-                if let Some(ref sid) = expected_session_id {
-                    rpc_params.insert("expected_session_id".into(), json!(sid));
-                }
-                if let Some(rev) = expected_generation {
-                    rpc_params.insert("expected_generation".into(), json!(rev));
-                }
+                rpc_params.insert("expected_session_id".into(), json!(&expected_session_id));
+                rpc_params.insert("expected_generation".into(), json!(expected_generation));
 
                 let mut cmd = vec!["guardrails".into(), "set".into()];
                 if danger_mode {
@@ -809,16 +751,13 @@ impl ControlCenterApp {
                     cmd.push("--disabled".into());
                     cmd.push(joined.join(","));
                 }
-                if let Some(sid) = expected_session_id {
-                    cmd.push("--session-id".into());
-                    cmd.push(sid);
-                }
-                if let Some(rev) = expected_generation {
-                    cmd.push("--generation".into());
-                    cmd.push(rev.to_string());
-                }
+                cmd.push("--session-id".into());
+                cmd.push(expected_session_id);
+                cmd.push("--generation".into());
+                cmd.push(expected_generation.to_string());
                 cmd.push("--accept-risk".into());
-                self.run_management_action_inner(
+                self.run_management_action_on_socket(
+                    target_socket,
                     Some(("guardrails", rpc_params)),
                     cmd,
                     "Applying guardrail policy...",
@@ -891,13 +830,31 @@ impl ControlCenterApp {
         success_msg: &str,
         clear_guardrail_dirty_on_ok: bool,
     ) {
+        self.run_management_action_on_socket(
+            self.socket.clone(),
+            direct_rpc,
+            cli_subcmd_args,
+            busy_label,
+            success_msg,
+            clear_guardrail_dirty_on_ok,
+        );
+    }
+
+    fn run_management_action_on_socket(
+        &self,
+        socket: PathBuf,
+        direct_rpc: Option<(&'static str, Map<String, Value>)>,
+        cli_subcmd_args: Vec<String>,
+        busy_label: &str,
+        success_msg: &str,
+        clear_guardrail_dirty_on_ok: bool,
+    ) {
         if !self.begin_privileged(busy_label) {
             return;
         }
         let fb = Arc::clone(&self.feedback);
         self.egui_ctx.request_repaint();
         let ctx = self.egui_ctx.clone();
-        let socket = self.socket.clone();
         let auth = self.auth.clone();
         let ok_text = success_msg.to_string();
         std::thread::spawn(move || {

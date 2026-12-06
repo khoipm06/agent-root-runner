@@ -174,6 +174,33 @@ fn partial_bypass_modal_discloses_non_ast_effects_from_policy_predicates() {
     let mut both = env_pair;
     both.disabled_categories.insert("resource".into());
     assert_eq!(guardrails::policy_non_ast_warnings(&both).len(), 2);
+
+    let danger = GuardrailPolicy {
+        disable_all: true,
+        disabled_categories: BTreeSet::new(),
+    };
+    let danger_warns = guardrails::policy_non_ast_warnings(&danger);
+    assert!(
+        danger_warns.iter().any(|w| w.contains("24 hours")),
+        "Dangerous Mode warnings must disclose 24-hour command timeout ceiling: {danger_warns:?}"
+    );
+}
+
+#[test]
+fn privileged_run_command_errors_when_stdout_pipe_remains_open_past_deadline() {
+    let auth = PrivilegedAuthHandle::default();
+    auth.reset();
+    let mut cmd = std::process::Command::new("/bin/sh");
+    // Spawn a short background sleep that inherits stdout while parent exits 0 immediately;
+    // timeout (150ms) expires before background process closes stdout.
+    cmd.args(["-c", "printf 'partial'; (sleep 1) & exit 0"]);
+    let err = auth
+        .run_command(cmd, Duration::from_millis(150), "helper failed")
+        .unwrap_err();
+    assert!(
+        err.contains("incomplete") || err.contains("Timed out"),
+        "incomplete stdout must return an error instead of empty Ok: {err}"
+    );
 }
 
 #[test]

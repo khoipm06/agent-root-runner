@@ -16,8 +16,130 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::{ActiveTab, DaemonSnapshot, WorkerFeedback};
+use super::ActiveTab;
 use crate::rpc::RpcClient;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DaemonSnapshot {
+    pub(crate) online: bool,
+    pub(crate) socket_path: Option<PathBuf>,
+    pub(crate) error: Option<String>,
+    pub(crate) version: String,
+    pub(crate) daemon_pid: Option<u64>,
+    pub(crate) uptime_sec_display: u64,
+    pub(crate) armed: bool,
+    pub(crate) forever: bool,
+    pub(crate) session_id: Option<String>,
+    pub(crate) remaining_sec_display: Option<u64>,
+    pub(crate) duration_seconds: Option<u64>,
+    pub(crate) quota_limit: Option<u64>,
+    pub(crate) quota_remaining: Option<u64>,
+    pub(crate) commands_executed: u64,
+    pub(crate) lifetime_commands: u64,
+    pub(crate) policy_known: bool,
+    pub(crate) policy_generation: Option<u64>,
+    pub(crate) danger_mode: bool,
+    pub(crate) partial_bypass: bool,
+    pub(crate) disabled_categories: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArmLimitMode {
+    DurationOnly,
+    QuotaOnly,
+    Forever,
+}
+
+#[derive(Clone)]
+pub(crate) enum PendingRiskyAction {
+    Arm {
+        target_socket: PathBuf,
+        extra_args: Vec<String>,
+        danger_mode: bool,
+        disabled: BTreeSet<String>,
+    },
+    UpdateGuardrails {
+        target_socket: PathBuf,
+        danger_mode: bool,
+        disabled: BTreeSet<String>,
+        expected_session_id: String,
+        expected_generation: u64,
+    },
+}
+
+pub(crate) const NOTICE_INFO_TTL: Duration = Duration::from_secs(4);
+pub(crate) const NOTICE_ERROR_TTL: Duration = Duration::from_secs(7);
+
+#[derive(Clone, Debug)]
+pub(crate) struct StatusNotice {
+    pub(crate) text: String,
+    pub(crate) is_err: bool,
+    pub(crate) expires_at: Instant,
+}
+
+impl StatusNotice {
+    pub(crate) fn new(text: impl Into<String>, is_err: bool) -> Self {
+        let ttl = if is_err {
+            NOTICE_ERROR_TTL
+        } else {
+            NOTICE_INFO_TTL
+        };
+        Self::with_ttl(text, is_err, Instant::now(), ttl)
+    }
+
+    pub(crate) fn with_ttl(
+        text: impl Into<String>,
+        is_err: bool,
+        now: Instant,
+        ttl: Duration,
+    ) -> Self {
+        let cleaned = collapse_whitespace_single_line(&text.into());
+        Self {
+            text: cleaned,
+            is_err,
+            expires_at: now + ttl,
+        }
+    }
+
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.expires_at
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerFeedback {
+    pub(crate) busy: bool,
+    pub(crate) busy_label: Option<String>,
+    pub(crate) status_msg: Option<StatusNotice>,
+    pub(crate) focus_requested: Option<Option<ActiveTab>>,
+    pub(crate) clear_guardrail_dirty: bool,
+}
+
+impl WorkerFeedback {
+    pub(crate) fn set_notice(&mut self, text: impl Into<String>, is_err: bool) {
+        self.status_msg = Some(StatusNotice::new(text, is_err));
+    }
+
+    pub(crate) fn try_begin_privileged(&mut self, label: impl Into<String>) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.busy_label = Some(label.into());
+        self.status_msg = None;
+        true
+    }
+
+    pub(crate) fn finish_privileged(&mut self, msg: Option<(String, bool)>) {
+        self.busy = false;
+        self.busy_label = None;
+        if let Some((text, is_err)) = msg {
+            self.set_notice(text, is_err);
+        }
+    }
+}
 
 pub struct GuiInstanceLock {
     _file: fs::File,
@@ -39,52 +161,63 @@ fn dir_is_owned_safe_for_uid(path: &Path, uid: u32) -> bool {
     })
 }
 
-fn dir_is_private_for_uid(path: &Path, uid: u32) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| {
-        m.is_dir()
-            && !m.file_type().is_symlink()
-            && m.uid() == uid
-            && (m.permissions().mode() & 0o077) == 0
-    })
+fn validate_and_fchmod_dir_0700(dir: &Path, uid: u32) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("Invalid runtime directory path: {}", dir.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "Refusing unsafe runtime directory {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe { libc::fstat(fd, &mut st) };
+    if stat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+        unsafe { libc::close(fd) };
+        return Err(format!(
+            "Refusing unsafe runtime directory {} (must be a real directory owned by uid {uid})",
+            dir.display()
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        let rc = unsafe { libc::fchmod(fd, 0o700) };
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if rc != 0 {
+            return Err(format!(
+                "Cannot restrict runtime directory {}: {err}",
+                dir.display()
+            ));
+        }
+        return Ok(());
+    }
+    unsafe { libc::close(fd) };
+    Ok(())
 }
 
 fn ensure_private_fallback_runtime_dir(uid: u32) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
-                return Err(format!(
-                    "Refusing unsafe runtime directory {} (must be a real directory owned by uid {uid})",
-                    dir.display()
-                ));
-            }
-            if (meta.permissions().mode() & 0o077) != 0 {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                    format!("Cannot restrict runtime directory {}: {e}", dir.display())
-                })?;
-            }
-            Ok(dir)
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "Cannot create runtime directory {}: {e}",
+                dir.display()
+            ));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|e| format!("Cannot create runtime directory {}: {e}", dir.display()))?;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("Cannot restrict runtime directory {}: {e}", dir.display()))?;
-            if !dir_is_private_for_uid(&dir, uid) {
-                return Err(format!(
-                    "Runtime directory {} failed ownership/mode validation",
-                    dir.display()
-                ));
-            }
-            Ok(dir)
-        }
-        Err(e) => Err(format!(
-            "Cannot inspect runtime directory {}: {e}",
-            dir.display()
-        )),
     }
+    validate_and_fchmod_dir_0700(&dir, uid)?;
+    Ok(dir)
 }
 
 fn gui_runtime_base_for_uid(uid: u32) -> Result<PathBuf, String> {
@@ -237,10 +370,15 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
         };
     }
 
-    let ping_resp = client.call("ping", Map::new(), Duration::from_secs(2)).ok();
+    let status_socket = client.socket_path().to_path_buf();
+    let ping_resp = client
+        .call("ping", Map::new(), Duration::from_secs(2))
+        .ok()
+        .filter(|_| client.socket_path() == status_socket.as_path());
     let gr_resp = client
         .call("guardrails_status", Map::new(), Duration::from_secs(2))
-        .ok();
+        .ok()
+        .filter(|_| client.socket_path() == status_socket.as_path());
 
     let res = &status_resp["result"];
     let armed = res["is_armed"].as_bool().unwrap_or(false);
@@ -271,7 +409,7 @@ fn fetch_snapshot(client: &mut RpcClient) -> DaemonSnapshot {
 
     DaemonSnapshot {
         online: true,
-        socket_path: Some(client.socket_path().to_path_buf()),
+        socket_path: Some(status_socket),
         error: None,
         version: ping_resp
             .as_ref()
@@ -464,9 +602,7 @@ impl PrivilegedAuthHandle {
         } else {
             deadline.min(Instant::now() + Duration::from_secs(2))
         };
-        let stdout_bytes = out_rx
-            .and_then(|rx| recv_until(&rx, drain_deadline))
-            .unwrap_or_default();
+        let stdout_result = out_rx.and_then(|rx| recv_until(&rx, drain_deadline));
         let stderr_bytes = err_rx
             .and_then(|rx| recv_until(&rx, drain_deadline))
             .unwrap_or_default();
@@ -480,10 +616,18 @@ impl PrivilegedAuthHandle {
 
         let status = wait_result?;
         if status.success() {
-            Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+            match stdout_result {
+                Some(stdout_bytes) => Ok(String::from_utf8_lossy(&stdout_bytes).into_owned()),
+                None => Err(
+                    "Timed out draining output from privileged helper; result incomplete.".into(),
+                ),
+            }
         } else {
             let stderr = String::from_utf8_lossy(&stderr_bytes);
-            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stdout = stdout_result
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
             Err(format_privileged_cmd_error(
                 status.code(),
                 &stderr,

@@ -89,6 +89,35 @@ pub fn set_user_autostart_enabled(home: &Path, enabled: bool) -> Result<(), Stri
     )
 }
 
+fn resolve_nearest_canonical(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for comp in suffix.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn paths_alias_system_autostart(entry: &Path) -> bool {
+    let sys = Path::new(AUTOSTART_PATH);
+    entry == sys || resolve_nearest_canonical(entry) == resolve_nearest_canonical(sys)
+}
+
 pub(crate) fn set_user_autostart_enabled_with_xdg_and_system(
     home: &Path,
     xdg_config_home: Option<&std::ffi::OsStr>,
@@ -96,6 +125,12 @@ pub(crate) fn set_user_autostart_enabled_with_xdg_and_system(
     system_autostart_exists: bool,
 ) -> Result<(), String> {
     let entry = user_autostart_entry_path_with_xdg(home, xdg_config_home);
+    if paths_alias_system_autostart(&entry) {
+        return Err(format!(
+            "Refusing to modify system autostart entry {} through per-user XDG_CONFIG_HOME.",
+            entry.display()
+        ));
+    }
     if enabled && system_autostart_exists {
         if entry.exists() {
             fs::remove_file(&entry)
@@ -749,6 +784,27 @@ mod tests {
             user_autostart_entry_path_with_xdg(&home, Some(std::ffi::OsStr::new("relative/cfg"))),
             home.join(".config/autostart/agent-root-runner-tray.desktop")
         );
+
+        // XDG_CONFIG_HOME pointing at /etc/xdg (directly or via symlink) must never touch the system entry.
+        let err = set_user_autostart_enabled_with_xdg_and_system(
+            &home,
+            Some(std::ffi::OsStr::new("/etc/xdg")),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("system autostart"));
+
+        let link_to_etc_xdg = dir.join("xdg-alias");
+        std::os::unix::fs::symlink("/etc/xdg", &link_to_etc_xdg).unwrap();
+        let err2 = set_user_autostart_enabled_with_xdg_and_system(
+            &home,
+            Some(link_to_etc_xdg.as_os_str()),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err2.contains("system autostart"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

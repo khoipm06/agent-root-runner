@@ -30,6 +30,8 @@ pub(crate) fn category_matches_filter(
 
 impl ControlCenterApp {
     pub(super) fn render_guardrails_tab(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
+        let can_edit_policy =
+            !snap.armed || (snap.policy_known && self.staged_policy_generation.is_some());
         section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_heading(
@@ -41,48 +43,61 @@ impl ControlCenterApp {
                 ),
             );
 
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                let mut danger_toggle = self.staged_danger_mode;
-                let danger_color = if danger_toggle {
-                    STATUS_DANGER
-                } else {
-                    INK_PRIMARY
-                };
-                if ui
-                    .checkbox(
-                        &mut danger_toggle,
-                        RichText::new("Dangerous Mode — skip all guardrails")
-                            .strong()
-                            .color(danger_color),
+            if snap.armed && !can_edit_policy {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Guardrail policy for the active session is unavailable; waiting for daemon refresh before enabling edits.",
                     )
-                    .changed()
-                {
-                    self.staged_danger_mode = danger_toggle;
-                    if danger_toggle {
-                        self.staged_disabled.clear();
+                    .size(TYPE_META)
+                    .color(STATUS_WARN),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.add_enabled_ui(can_edit_policy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut danger_toggle = self.staged_danger_mode;
+                    let danger_color = if danger_toggle {
+                        STATUS_DANGER
+                    } else {
+                        INK_PRIMARY
+                    };
+                    if ui
+                        .checkbox(
+                            &mut danger_toggle,
+                            RichText::new("Dangerous Mode — skip all guardrails")
+                                .strong()
+                                .color(danger_color),
+                        )
+                        .changed()
+                    {
+                        self.staged_danger_mode = danger_toggle;
+                        if danger_toggle {
+                            self.staged_disabled.clear();
+                        }
+                        self.recompute_dirty(snap);
                     }
-                    self.recompute_dirty(snap);
-                }
 
-                ui.add_space(8.0);
-                if secondary_button(
-                    ui,
-                    "Restore Full Protection",
-                    self.staged_danger_mode || !self.staged_disabled.is_empty(),
-                ) {
-                    self.staged_danger_mode = false;
-                    self.staged_disabled.clear();
-                    self.recompute_dirty(snap);
-                }
+                    ui.add_space(8.0);
+                    if secondary_button(
+                        ui,
+                        "Restore Full Protection",
+                        self.staged_danger_mode || !self.staged_disabled.is_empty(),
+                    ) {
+                        self.staged_danger_mode = false;
+                        self.staged_disabled.clear();
+                        self.recompute_dirty(snap);
+                    }
 
-                if secondary_button(ui, "Preset: Scripts & Systemd Units", true) {
-                    self.staged_danger_mode = false;
-                    self.staged_disabled.clear();
-                    self.staged_disabled.insert("evasion".into());
-                    self.staged_disabled.insert("persistence_tamper".into());
-                    self.recompute_dirty(snap);
-                }
+                    if secondary_button(ui, "Preset: Scripts & Systemd Units", true) {
+                        self.staged_danger_mode = false;
+                        self.staged_disabled.clear();
+                        self.staged_disabled.insert("evasion".into());
+                        self.staged_disabled.insert("persistence_tamper".into());
+                        self.recompute_dirty(snap);
+                    }
+                });
             });
 
             ui.add_space(8.0);
@@ -104,7 +119,7 @@ impl ControlCenterApp {
             });
 
             let is_busy = self.is_privileged_busy();
-            if snap.armed && self.guardrail_edits_dirty {
+            if snap.armed && can_edit_policy && self.guardrail_edits_dirty {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -120,11 +135,12 @@ impl ControlCenterApp {
                             .add_enabled(snap.online && !is_busy, primary_button("Apply Policy"))
                             .clicked()
                         {
-                            self.request_guardrails_update();
+                            self.request_guardrails_update(snap);
                         }
                         if secondary_button(ui, "Discard", !is_busy) {
                             self.staged_danger_mode = snap.danger_mode;
                             self.staged_disabled = snap.disabled_categories.clone();
+                            self.staged_policy_generation = snap.policy_generation;
                             self.guardrail_edits_dirty = false;
                         }
                     });
@@ -180,12 +196,15 @@ impl ControlCenterApp {
                         ui.horizontal(|ui| {
                             let mut protected = !is_bypassed;
                             let changed = ui
-                                .checkbox(
-                                    &mut protected,
-                                    RichText::new(cat.title)
-                                        .size(TYPE_BODY)
-                                        .strong()
-                                        .color(INK_PRIMARY),
+                                .add_enabled(
+                                    can_edit_policy,
+                                    egui::Checkbox::new(
+                                        &mut protected,
+                                        RichText::new(cat.title)
+                                            .size(TYPE_BODY)
+                                            .strong()
+                                            .color(INK_PRIMARY),
+                                    ),
                                 )
                                 .changed();
                             if changed {
@@ -259,6 +278,7 @@ pub(crate) fn policy_non_ast_warnings(
         warnings.push(
             "All 13 AST categories, environment variable filters, and child resource limits will be skipped.",
         );
+        warnings.push("Command timeouts can run up to 24 hours instead of 1 hour.");
         return warnings;
     }
     if normalized.bypasses_rlimits() {

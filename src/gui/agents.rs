@@ -55,8 +55,6 @@ pub const KNOWN_AGENTS: &[AgentSpec] = &[
 pub struct DetectedAgent {
     pub spec: AgentSpec,
     pub binary_path: Option<PathBuf>,
-    pub cli_command: String,
-    pub args: Vec<String>,
 }
 
 #[derive(Default)]
@@ -182,7 +180,12 @@ pub fn mcp_json_config_snippet(socket: &Path) -> String {
     .unwrap_or_default()
 }
 
-pub fn scan_installed_agents(socket: &Path) -> Vec<DetectedAgent> {
+pub fn format_agent_cli_command(spec: AgentSpec, socket: &Path) -> String {
+    let args = agent_registration_args(spec, socket);
+    format!("{} {}", spec.id, crate::mcp::shell_join(&args))
+}
+
+pub fn scan_installed_agents() -> Vec<DetectedAgent> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path_env = std::env::var("PATH").ok();
     let dirs = candidate_search_dirs(home.as_deref(), path_env.as_deref());
@@ -191,19 +194,16 @@ pub fn scan_installed_agents(socket: &Path) -> Vec<DetectedAgent> {
         .iter()
         .map(|&spec| {
             let binary_path = find_executable_in_dirs(spec.id, &dirs);
-            let args = agent_registration_args(spec, socket);
-            let cli_command = format!("{} {}", spec.id, args.join(" "));
-            DetectedAgent {
-                spec,
-                binary_path,
-                cli_command,
-                args,
-            }
+            DetectedAgent { spec, binary_path }
         })
         .collect()
 }
 
 const MCP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKE_LINE_BYTES: usize = 128 * 1024;
+const MAX_HANDSHAKE_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_HELPER_EXCERPT_BYTES: usize = 64 * 1024;
+const MAX_HELPER_DISCARD_BYTES: usize = 1024 * 1024;
 
 fn kill_child_group(child: &mut std::process::Child) {
     let pgid = child.id() as libc::pid_t;
@@ -214,6 +214,54 @@ fn kill_child_group(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Read up to `max_keep` bytes for diagnostics while bounding total drained
+/// output at `max_total` so a noisy helper cannot exhaust GUI memory.
+fn read_bounded_excerpt<R: Read>(mut r: R, max_keep: usize, max_total: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let take = n.min(max_keep.saturating_sub(kept.len()));
+                kept.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    truncated = true;
+                }
+                total = total.saturating_add(n);
+                if total >= max_total {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+fn validate_jsonrpc_success_envelope(
+    val: &Value,
+    expected_id: i64,
+    stage: &str,
+) -> Result<(), String> {
+    if val["jsonrpc"].as_str() != Some("2.0") {
+        return Err(format!(
+            "MCP {stage} response missing required jsonrpc \"2.0\" version."
+        ));
+    }
+    if val["id"].as_i64() != Some(expected_id) {
+        return Err(format!("MCP {stage} response returned unexpected id."));
+    }
+    if val.get("error").is_some() || val.get("result").is_none() {
+        return Err(format!(
+            "MCP {stage} response must contain a result without an error field."
+        ));
+    }
+    Ok(())
 }
 
 pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String, String> {
@@ -258,17 +306,46 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
     let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
+        let mut total_bytes = 0usize;
+        let mut line = Vec::new();
         loop {
-            let mut buf = String::new();
-            match reader.read_line(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line_tx.send(Ok(buf)).is_err() {
-                        break;
+            let chunk = match reader.fill_buf() {
+                Ok([]) => {
+                    if !line.is_empty() {
+                        let _ = line_tx.send(
+                            String::from_utf8(std::mem::take(&mut line))
+                                .map_err(|e| format!("non-UTF-8 MCP stdout: {e}")),
+                        );
                     }
+                    break;
                 }
+                Ok(buf) => buf,
                 Err(e) => {
                     let _ = line_tx.send(Err(e.to_string()));
+                    break;
+                }
+            };
+            let take = chunk
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(chunk.len());
+            total_bytes = total_bytes.saturating_add(take);
+            if line.len().saturating_add(take) > MAX_HANDSHAKE_LINE_BYTES
+                || total_bytes > MAX_HANDSHAKE_TOTAL_BYTES
+            {
+                let _ = line_tx.send(Err(
+                    "MCP stdout exceeded maximum handshake size limit.".into()
+                ));
+                break;
+            }
+            line.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            if line.last() == Some(&b'\n') {
+                let raw = std::mem::take(&mut line);
+                let msg = String::from_utf8(raw).map_err(|e| format!("non-UTF-8 MCP stdout: {e}"));
+                let is_err = msg.is_err();
+                if line_tx.send(msg).is_err() || is_err {
                     break;
                 }
             }
@@ -277,9 +354,8 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
 
     let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut pipe = stderr;
-        let _ = pipe.read_to_end(&mut buf);
+        let (buf, _) =
+            read_bounded_excerpt(stderr, MAX_HELPER_EXCERPT_BYTES, MAX_HELPER_DISCARD_BYTES);
         let _ = err_tx.send(buf);
     });
 
@@ -310,6 +386,10 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
             return Err(format!("Invalid JSON on MCP initialize response: {e}"));
         }
     };
+    if let Err(msg) = validate_jsonrpc_success_envelope(&init_val, 1, "initialize") {
+        kill_child_group(&mut child);
+        return Err(msg);
+    }
     let protocol_ok = init_val["result"]["protocolVersion"]
         .as_str()
         .is_some_and(|v| ["2024-11-05", "2025-03-26", "2025-06-18"].contains(&v));
@@ -318,8 +398,7 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
     let server_ver = init_val["result"]["serverInfo"]["version"]
         .as_str()
         .map(str::to_string);
-    if init_val["id"].as_i64() != Some(1) || !protocol_ok || !server_name_ok || server_ver.is_none()
-    {
+    if !protocol_ok || !server_name_ok || server_ver.is_none() {
         kill_child_group(&mut child);
         return Err("MCP initialize response missing valid protocolVersion or serverInfo.".into());
     }
@@ -353,14 +432,45 @@ pub fn verify_mcp_handshake_with_exe(exe: &Path, socket: &Path) -> Result<String
             return Err(format!("Invalid JSON on MCP tools/list response: {e}"));
         }
     };
-    let found_tool = tools_val["id"].as_i64() == Some(2)
-        && tools_val["result"]["tools"]
-            .as_array()
-            .is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|t| t["name"].as_str() == Some("run_privileged_command"))
-            });
+    if let Err(msg) = validate_jsonrpc_success_envelope(&tools_val, 2, "tools/list") {
+        kill_child_group(&mut child);
+        return Err(msg);
+    }
+    let found_tool = tools_val["result"]["tools"]
+        .as_array()
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t["name"].as_str() == Some("run_privileged_command"))
+        });
+
+    // Validate the remainder of stdout through EOF so unexpected trailing
+    // output (such as stray logs) cannot pollute the MCP stdio stream.
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            kill_child_group(&mut child);
+            return Err("MCP handshake timed out waiting for stdout EOF.".into());
+        }
+        match line_rx.recv_timeout(rem) {
+            Ok(Ok(extra)) if extra.trim().is_empty() => continue,
+            Ok(Ok(_)) => {
+                kill_child_group(&mut child);
+                return Err(
+                    "MCP server emitted unexpected trailing stdout output after tools/list.".into(),
+                );
+            }
+            Ok(Err(e)) => {
+                kill_child_group(&mut child);
+                return Err(format!("Failed reading MCP stdout: {e}"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_child_group(&mut child);
+                return Err("MCP handshake timed out waiting for stdout EOF.".into());
+            }
+        }
+    }
 
     let status = loop {
         match child.try_wait() {
@@ -425,7 +535,7 @@ fn recv_non_empty_line(
 pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, socket: &Path) {
     if !state.initialized {
         state.initialized = true;
-        state.detected = scan_installed_agents(socket);
+        state.detected = scan_installed_agents();
     }
 
     let is_busy = state.busy.lock().map(|b| *b).unwrap_or(false);
@@ -487,7 +597,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                     });
                 }
                 if compact_secondary_button(ui, "Rescan", !is_busy) {
-                    state.detected = scan_installed_agents(socket);
+                    state.detected = scan_installed_agents();
                 }
             });
         });
@@ -512,6 +622,8 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
 
         ui.add_space(10.0);
         for (idx, agent) in state.detected.iter().enumerate() {
+            let current_args = agent_registration_args(agent.spec, socket);
+            let cli_command = format_agent_cli_command(agent.spec, socket);
             if idx > 0 {
                 ui.add_space(4.0);
                 ui.separator();
@@ -533,7 +645,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if compact_secondary_button(ui, "Copy CLI", true) {
-                        ui.ctx().copy_text(agent.cli_command.clone());
+                        ui.ctx().copy_text(cli_command.clone());
                         if let Ok(mut f) = state.feedback.lock() {
                             *f = Some(StatusNotice::new(
                                 format!("Copied {} registration command.", agent.spec.display_name),
@@ -549,7 +661,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                         spawn_agent_register(
                             bin.clone(),
                             agent.spec.display_name,
-                            agent.args.clone(),
+                            current_args.clone(),
                             Arc::clone(&state.busy),
                             Arc::clone(&state.feedback),
                             ui.ctx().clone(),
@@ -558,7 +670,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
                 });
             });
             ui.label(
-                RichText::new(&agent.cli_command)
+                RichText::new(&cli_command)
                     .monospace()
                     .size(TYPE_META)
                     .color(INK_MUTED),
@@ -604,21 +716,25 @@ fn spawn_agent_register(
 
         let outcome: Result<String, String> = match cmd.spawn() {
             Ok(mut child) => {
-                let out_rx = child.stdout.take().map(|mut p| {
+                let out_rx = child.stdout.take().map(|p| {
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
-                        let mut b = Vec::new();
-                        let _ = p.read_to_end(&mut b);
-                        let _ = tx.send(b);
+                        let _ = tx.send(read_bounded_excerpt(
+                            p,
+                            MAX_HELPER_EXCERPT_BYTES,
+                            MAX_HELPER_DISCARD_BYTES,
+                        ));
                     });
                     rx
                 });
-                let err_rx = child.stderr.take().map(|mut p| {
+                let err_rx = child.stderr.take().map(|p| {
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
-                        let mut b = Vec::new();
-                        let _ = p.read_to_end(&mut b);
-                        let _ = tx.send(b);
+                        let _ = tx.send(read_bounded_excerpt(
+                            p,
+                            MAX_HELPER_EXCERPT_BYTES,
+                            MAX_HELPER_DISCARD_BYTES,
+                        ));
                     });
                     rx
                 });
@@ -654,15 +770,15 @@ fn spawn_agent_register(
                 } else {
                     deadline.min(Instant::now() + Duration::from_secs(1))
                 };
-                let recv_bounded = |rx: Option<mpsc::Receiver<Vec<u8>>>| {
+                let recv_bounded = |rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>| {
                     rx.and_then(|r| {
                         let rem = drain_deadline.saturating_duration_since(Instant::now());
                         r.recv_timeout(rem).ok()
                     })
                     .unwrap_or_default()
                 };
-                let stdout = recv_bounded(out_rx);
-                let stderr = recv_bounded(err_rx);
+                let (stdout, _) = recv_bounded(out_rx);
+                let (stderr, _) = recv_bounded(err_rx);
                 if timed_out {
                     Err(format!("{display_name} registration timed out after 15s."))
                 } else {
@@ -704,144 +820,5 @@ fn spawn_agent_register(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn executable_scanner_checks_path_and_user_tool_directories() {
-        let dir = std::env::temp_dir().join(format!("arr-agent-scan-{}", uuid::Uuid::new_v4()));
-        let opencode_dir = dir.join(".opencode/bin");
-        std::fs::create_dir_all(&opencode_dir).unwrap();
-        let fake_bin = opencode_dir.join("opencode");
-        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let search = candidate_search_dirs(Some(&dir), Some("/nonexistent/bin"));
-        assert_eq!(find_executable_in_dirs("opencode", &search), Some(fake_bin));
-        assert_eq!(find_executable_in_dirs("missing-cli", &search), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mcp_handshake_verifier_validates_initialize_and_tools_list_stdio_stream() {
-        let dir = std::env::temp_dir().join(format!("arr-mcp-probe-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("mock-arr-mcp.sh");
-        // Strictly verify request order: initialize -> notifications/initialized -> tools/list.
-        std::fs::write(
-            &script,
-            concat!(
-                "#!/bin/sh\n",
-                "read -r line1 || exit 1\n",
-                "case \"$line1\" in *'\"method\":\"initialize\"'*) ;; *) exit 2 ;; esac\n",
-                r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
-                "\n",
-                "read -r line2 || exit 3\n",
-                "case \"$line2\" in *'\"method\":\"notifications/initialized\"'*) ;; *) exit 4 ;; esac\n",
-                "read -r line3 || exit 5\n",
-                "case \"$line3\" in *'\"method\":\"tools/list\"'*) ;; *) exit 6 ;; esac\n",
-                r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"run_privileged_command"}]}}'"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let msg = verify_mcp_handshake_with_exe(&script, Path::new("/tmp/unused.sock")).unwrap();
-        assert!(msg.contains("v1.2.1"));
-        assert!(msg.contains("run_privileged_command"));
-
-        // Missing protocolVersion must be rejected before tools/list is sent.
-        let bad = dir.join("mock-arr-mcp-bad.sh");
-        std::fs::write(
-            &bad,
-            concat!(
-                "#!/bin/sh\n",
-                "read -r _line1 || exit 1\n",
-                r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"agent-root-runner","version":"1.2.1"}}}'"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(verify_mcp_handshake_with_exe(&bad, Path::new("/tmp/unused.sock")).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn registration_args_target_user_global_configs_and_include_custom_socket() {
-        let default_sock = Path::new(crate::rpc::DEFAULT_SOCKET);
-        let custom_sock = Path::new("/tmp/custom-arr.sock");
-        let opencode = KNOWN_AGENTS.iter().find(|a| a.id == "opencode").unwrap();
-        assert_eq!(
-            agent_registration_args(*opencode, default_sock),
-            vec![
-                "mcp",
-                "add",
-                "--global",
-                "agent-root-runner",
-                "--",
-                BIN_PATH,
-                "mcp"
-            ]
-        );
-        assert_eq!(
-            agent_registration_args(*opencode, custom_sock),
-            vec![
-                "mcp",
-                "add",
-                "--global",
-                "agent-root-runner",
-                "--",
-                BIN_PATH,
-                "--socket",
-                "/tmp/custom-arr.sock",
-                "mcp"
-            ]
-        );
-        let claude = KNOWN_AGENTS.iter().find(|a| a.id == "claude").unwrap();
-        assert_eq!(
-            agent_registration_args(*claude, default_sock),
-            vec![
-                "mcp",
-                "add",
-                "--scope",
-                "user",
-                "agent-root-runner",
-                "--",
-                BIN_PATH,
-                "mcp"
-            ]
-        );
-        let default_json: Value =
-            serde_json::from_str(&mcp_json_config_snippet(default_sock)).unwrap();
-        assert_eq!(
-            default_json["mcpServers"]["agent-root-runner"]["args"],
-            serde_json::json!(["mcp"])
-        );
-        let custom_json: Value =
-            serde_json::from_str(&mcp_json_config_snippet(custom_sock)).unwrap();
-        assert_eq!(
-            custom_json["mcpServers"]["agent-root-runner"]["args"],
-            serde_json::json!(["--socket", "/tmp/custom-arr.sock", "mcp"])
-        );
-    }
-
-    #[test]
-    fn augmented_tool_path_includes_mise_shims_and_binary_parent() {
-        let dir = std::env::temp_dir().join(format!("arr-path-aug-{}", uuid::Uuid::new_v4()));
-        let mise_shims = dir.join(".local/share/mise/shims");
-        let bin_dir = dir.join(".bun/bin");
-        std::fs::create_dir_all(&mise_shims).unwrap();
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let fake_bin = bin_dir.join("claude");
-
-        let joined = build_augmented_tool_path(Some(&dir), Some("/usr/bin"), Some(&fake_bin));
-        let entries: Vec<PathBuf> = std::env::split_paths(&joined).collect();
-        assert!(entries.contains(&bin_dir));
-        assert!(entries.contains(&mise_shims));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "agents_tests.rs"]
+mod tests;
