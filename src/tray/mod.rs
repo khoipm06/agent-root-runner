@@ -1,235 +1,23 @@
-use std::fs::{self, OpenOptions};
-use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::*;
 use ksni::{Category, Status, ToolTip};
 use serde_json::Map;
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    flag,
+};
 
 mod dialogs;
+mod process;
 use self::dialogs::*;
-
-pub struct TrayLock {
-    _file: std::fs::File,
-}
-
-pub fn tray_lock_path_for_uid(uid: u32) -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join("agent-root-runner-tray.lock")
-    } else {
-        let run_user = PathBuf::from(format!("/run/user/{uid}"));
-        if run_user.exists() {
-            run_user.join("agent-root-runner-tray.lock")
-        } else {
-            std::env::temp_dir().join(format!("agent-root-runner-tray-{uid}.lock"))
-        }
-    }
-}
-
-pub fn try_acquire_tray_lock() -> Result<Option<TrayLock>, String> {
-    let uid = unsafe { libc::getuid() };
-    let path = tray_lock_path_for_uid(uid);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| format!("Cannot open lock file {}: {e}", path.display()))?;
-
-    let fd = file.as_raw_fd();
-    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Ok(Some(TrayLock { _file: file }))
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            Ok(None)
-        } else {
-            Err(format!("Failed to lock {}: {err}", path.display()))
-        }
-    }
-}
-
-pub fn is_tray_running_for_uid(uid: u32) -> bool {
-    let path = tray_lock_path_for_uid(uid);
-    if !path.exists() {
-        return false;
-    }
-    match OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(file) => {
-            let fd = file.as_raw_fd();
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
-                false
-            } else {
-                true
-            }
-        }
-        Err(_) => false,
-    }
-}
-
-struct UserPasswd {
-    uid: u32,
-    gid: u32,
-    name: String,
-    home: PathBuf,
-}
-
-fn supplementary_groups_for_user(name: &str, primary_gid: u32) -> Vec<libc::gid_t> {
-    let Ok(c_name) = std::ffi::CString::new(name) else {
-        return vec![primary_gid];
-    };
-    let mut ngroups: libc::c_int = 32;
-    let mut groups = vec![0 as libc::gid_t; ngroups as usize];
-    let rc = unsafe {
-        libc::getgrouplist(
-            c_name.as_ptr(),
-            primary_gid,
-            groups.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
-    if rc == -1 && ngroups > 0 {
-        groups.resize(ngroups as usize, 0);
-        let rc2 = unsafe {
-            libc::getgrouplist(
-                c_name.as_ptr(),
-                primary_gid,
-                groups.as_mut_ptr(),
-                &mut ngroups,
-            )
-        };
-        if rc2 >= 0 {
-            groups.truncate(ngroups as usize);
-            return groups;
-        }
-    } else if rc >= 0 {
-        groups.truncate(ngroups as usize);
-        return groups;
-    }
-    vec![primary_gid]
-}
-
-fn get_user_by_uid(uid: u32) -> Option<UserPasswd> {
-    unsafe {
-        let passwd = libc::getpwuid(uid);
-        if passwd.is_null() || (*passwd).pw_name.is_null() || (*passwd).pw_dir.is_null() {
-            return None;
-        }
-        let name = std::ffi::CStr::from_ptr((*passwd).pw_name)
-            .to_string_lossy()
-            .into_owned();
-        let home = PathBuf::from(
-            std::ffi::CStr::from_ptr((*passwd).pw_dir)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        Some(UserPasswd {
-            uid,
-            gid: (*passwd).pw_gid,
-            name,
-            home,
-        })
-    }
-}
-
-pub(crate) fn spawn_reaped(cmd: &mut Command) -> io::Result<()> {
-    let mut child = cmd.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
-pub fn ensure_tray_running() {
-    let target_uid = if let Ok(sudo_uid) = std::env::var("SUDO_UID") {
-        sudo_uid.parse::<u32>().unwrap_or(0)
-    } else if let Ok(pk_uid) = std::env::var("PKEXEC_UID") {
-        pk_uid.parse::<u32>().unwrap_or(0)
-    } else {
-        unsafe { libc::getuid() }
-    };
-
-    if target_uid == 0 || is_tray_running_for_uid(target_uid) {
-        return;
-    }
-
-    let exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/agent-root-runner"));
-    let mut cmd = Command::new(exe);
-    cmd.arg("tray")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    let runtime_dir = PathBuf::from(format!("/run/user/{target_uid}"));
-    if runtime_dir.is_dir() {
-        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
-        let bus = runtime_dir.join("bus");
-        if bus.exists() {
-            cmd.env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={}", bus.display()),
-            );
-        }
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            for candidate in ["wayland-0", "wayland-1"] {
-                if fs::symlink_metadata(runtime_dir.join(candidate))
-                    .is_ok_and(|m| m.file_type().is_socket())
-                {
-                    cmd.env("WAYLAND_DISPLAY", candidate);
-                    break;
-                }
-            }
-        }
-    }
-
-    let euid = unsafe { libc::geteuid() };
-    let drop_target = if euid == 0 {
-        let Some(pw) = get_user_by_uid(target_uid) else {
-            return;
-        };
-        let groups = supplementary_groups_for_user(&pw.name, pw.gid);
-        cmd.env("HOME", &pw.home)
-            .env("USER", &pw.name)
-            .env("LOGNAME", &pw.name);
-        Some((pw.uid, pw.gid, groups))
-    } else {
-        None
-    };
-
-    unsafe {
-        cmd.pre_exec(move || {
-            let _ = libc::setsid();
-            if let Some((uid, gid, ref groups)) = drop_target {
-                if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::setgid(gid) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::setuid(uid) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-
-    if let Err(e) = spawn_reaped(&mut cmd) {
-        eprintln!("Warning: failed to spawn tray indicator: {e}");
-    }
-}
+pub use self::process::*;
 
 #[derive(Clone, Debug)]
 pub struct RootRunnerTray {
@@ -240,6 +28,8 @@ pub struct RootRunnerTray {
     remaining_seconds: Option<u64>,
     quota_remaining: Option<u64>,
     commands_executed: u64,
+    danger_mode: bool,
+    disabled_guardrails_count: usize,
 }
 
 impl RootRunnerTray {
@@ -252,6 +42,8 @@ impl RootRunnerTray {
             remaining_seconds: None,
             quota_remaining: None,
             commands_executed: 0,
+            danger_mode: false,
+            disabled_guardrails_count: 0,
         }
     }
 }
@@ -271,12 +63,19 @@ impl ksni::Tray for RootRunnerTray {
         if !self.available {
             "Agent Root Runner (Offline)".into()
         } else if self.armed {
-            if self.forever {
-                "ARMED (Forever)".into()
-            } else if let Some(rem) = self.remaining_seconds {
-                format!("ARMED ({rem}s)")
+            let suffix = if self.danger_mode {
+                " [DANGER]"
+            } else if self.disabled_guardrails_count > 0 {
+                " [BYPASS]"
             } else {
-                "ARMED".into()
+                ""
+            };
+            if self.forever {
+                format!("ARMED (Forever){suffix}")
+            } else if let Some(rem) = self.remaining_seconds {
+                format!("ARMED ({rem}s){suffix}")
+            } else {
+                format!("ARMED{suffix}")
             }
         } else {
             "DISARMED".into()
@@ -285,7 +84,13 @@ impl ksni::Tray for RootRunnerTray {
 
     fn icon_name(&self) -> String {
         if self.armed {
-            "security-high".into()
+            if self.danger_mode {
+                "dialog-warning".into()
+            } else if self.disabled_guardrails_count > 0 {
+                "security-medium".into()
+            } else {
+                "security-high".into()
+            }
         } else {
             "security-low".into()
         }
@@ -308,7 +113,14 @@ impl ksni::Tray for RootRunnerTray {
                 Some(q) => format!("{q} commands left"),
                 None => "Unlimited quota".into(),
             };
-            format!("Privileged execution enabled\n{time_str}\n{quota_str}")
+            let gr_str = if self.danger_mode {
+                "Dangerous Mode: all guardrails skipped".into()
+            } else if self.disabled_guardrails_count > 0 {
+                format!("{} guardrail(s) disabled", self.disabled_guardrails_count)
+            } else {
+                "All guardrails active".into()
+            };
+            format!("Privileged execution enabled\n{time_str}\n{quota_str}\n{gr_str}")
         } else {
             "Privileged execution is disabled".into()
         };
@@ -348,12 +160,27 @@ impl ksni::Tray for RootRunnerTray {
             .into(),
         );
 
-        if self.armed
-            && let Some(quota) = self.quota_remaining
-        {
+        if self.armed {
+            if let Some(quota) = self.quota_remaining {
+                items.push(
+                    StandardItem {
+                        label: format!("Quota: {quota} remaining"),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            let gr_label = if self.danger_mode {
+                "Guardrails: Dangerous Mode (All Off)".to_string()
+            } else if self.disabled_guardrails_count > 0 {
+                format!("Guardrails: {} disabled", self.disabled_guardrails_count)
+            } else {
+                "Guardrails: Full Protection".to_string()
+            };
             items.push(
                 StandardItem {
-                    label: format!("Quota: {quota} remaining"),
+                    label: gr_label,
                     enabled: false,
                     ..Default::default()
                 }
@@ -430,6 +257,34 @@ impl ksni::Tray for RootRunnerTray {
                 }
                 .into(),
             );
+
+            if self.danger_mode || self.disabled_guardrails_count > 0 {
+                let sock_restore = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Restore All Guardrails".into(),
+                        icon_name: "security-high".into(),
+                        activate: Box::new(move |_| {
+                            spawn_guardrails(&sock_restore, &["reset"]);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            } else {
+                let sock_danger = self.socket.clone();
+                items.push(
+                    StandardItem {
+                        label: "Dangerous Mode (Skip All Guardrails)...".into(),
+                        icon_name: "dialog-warning".into(),
+                        activate: Box::new(move |_| {
+                            prompt_tray_danger_mode(sock_danger.clone());
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
 
             let sock = self.socket.clone();
             items.push(
@@ -543,6 +398,9 @@ impl ksni::Tray for RootRunnerTray {
 }
 
 pub fn run_tray(socket: &Path) -> Result<i32, String> {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let _lock = match try_acquire_tray_lock()? {
         Some(lock) => lock,
         None => {
@@ -550,6 +408,10 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
             return Ok(0);
         }
     };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = flag::register(SIGTERM, stop.clone());
+    let _ = flag::register(SIGINT, stop.clone());
 
     let tray = RootRunnerTray::new(socket.to_path_buf());
 
@@ -563,12 +425,15 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
     let mut notified_expiry = false;
 
     let mut client = crate::rpc::RpcClient::new(socket.to_path_buf());
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         if handle.is_closed() {
             break;
         }
 
         let resp = client.call("status", Map::new(), Duration::from_secs(2));
+        let gr_resp = client
+            .call("guardrails_status", Map::new(), Duration::from_secs(2))
+            .ok();
 
         if let Ok(v) = &resp
             && let Some(res) = v.get("result")
@@ -597,6 +462,20 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
             }
         }
 
+        let (danger_mode, disabled_count) = gr_resp
+            .as_ref()
+            .and_then(|v| v.get("result"))
+            .map(|gr| {
+                (
+                    gr["danger_mode"].as_bool().unwrap_or(false),
+                    gr["disabled_categories"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or((false, 0));
+
         let updated = handle.update(|tray| match resp {
             Ok(v) => {
                 if let Some(res) = v.get("result") {
@@ -607,12 +486,16 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
                         res["remaining_seconds"].as_f64().map(|v| v.round() as u64);
                     tray.quota_remaining = res["quota_remaining"].as_u64();
                     tray.commands_executed = res["commands_executed"].as_u64().unwrap_or(0);
+                    tray.danger_mode = tray.armed && danger_mode;
+                    tray.disabled_guardrails_count = if tray.armed { disabled_count } else { 0 };
                 } else {
                     tray.available = false;
                     tray.armed = false;
                     tray.forever = false;
                     tray.remaining_seconds = None;
                     tray.quota_remaining = None;
+                    tray.danger_mode = false;
+                    tray.disabled_guardrails_count = 0;
                 }
             }
             Err(_) => {
@@ -621,6 +504,8 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
                 tray.forever = false;
                 tray.remaining_seconds = None;
                 tray.quota_remaining = None;
+                tray.danger_mode = false;
+                tray.disabled_guardrails_count = 0;
             }
         });
 
@@ -628,9 +513,15 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
             break;
         }
 
-        std::thread::sleep(Duration::from_secs(2));
+        for _ in 0..20 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
+    handle.shutdown().wait();
     Ok(0)
 }
 
@@ -638,38 +529,6 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
 mod tests {
     use super::*;
     use ksni::Tray;
-
-    #[test]
-    fn spawn_reaped_reaps_short_lived_child_without_zombie() {
-        let marker = std::env::temp_dir().join(format!(
-            "arr-reap-{}-{}.pid",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(format!("printf '%s' \"$$\" > {}", marker.display()));
-        spawn_reaped(&mut cmd).unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let pid: i32 = std::fs::read_to_string(&marker)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let _ = std::fs::remove_file(&marker);
-
-        while std::time::Instant::now() < deadline {
-            if !Path::new(&format!("/proc/{pid}")).exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("child pid {pid} remained un-reaped in /proc");
-    }
 
     #[test]
     fn forever_session_disables_time_extension_items_in_menu() {
@@ -694,19 +553,5 @@ mod tests {
             }
         }
         assert_eq!(checked, 2);
-    }
-
-    #[test]
-    fn supplementary_group_lookup_includes_current_user_primary_gid() {
-        let uid = unsafe { libc::getuid() };
-        if let Some(pw) = get_user_by_uid(uid) {
-            let groups = supplementary_groups_for_user(&pw.name, pw.gid);
-            assert!(
-                groups.contains(&pw.gid),
-                "group list for {} should include primary gid {}",
-                pw.name,
-                pw.gid
-            );
-        }
     }
 }

@@ -1,5 +1,6 @@
 mod audit;
 mod audit_view;
+mod cli_guardrails;
 mod daemon;
 mod executor;
 mod guardrails;
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use cli_guardrails::GuardrailsCmd;
 use rpc::{daemon_error_exit, resolve_socket, rpc};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,6 +66,22 @@ enum Commands {
         forever: bool,
         #[arg(long, help = "Maximum admitted commands before automatic disarm")]
         quota: Option<u64>,
+        #[arg(
+            long,
+            help = "Enable Dangerous Mode: skip all guardrails, env filters, and child rlimits for this session"
+        )]
+        danger_mode: bool,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "Comma-separated guardrail categories to disable for this session"
+        )]
+        disable_guardrails: Vec<String>,
+        #[arg(
+            long,
+            help = "Accept full responsibility when disabling guardrails non-interactively"
+        )]
+        accept_risk: bool,
     },
     #[command(about = "Extend an active arm session's duration or command quota (requires root)")]
     Extend {
@@ -74,6 +92,13 @@ enum Commands {
     },
     #[command(about = "Disarm the daemon immediately and terminate in-flight commands")]
     Disarm,
+    #[command(
+        about = "Inspect, dry-run check, or configure session-scoped guardrails and Dangerous Mode"
+    )]
+    Guardrails {
+        #[command(subcommand)]
+        action: Option<GuardrailsCmd>,
+    },
     #[command(about = "Install daemon systemd unit, binary, autostart tray, and shell completions")]
     Install {
         #[arg(
@@ -102,7 +127,7 @@ enum Commands {
     #[command(about = "Start Model Context Protocol (MCP) server over stdio for AI agents")]
     Mcp,
     #[command(
-        about = "View recent audit log entries from the daemon (interactive TUI by default, or raw text)"
+        about = "View recent audit log entries from the daemon (interactive TUI by default, or raw/JSON)"
     )]
     Log {
         #[arg(
@@ -116,9 +141,26 @@ enum Commands {
             help = "Output raw plain text logs instead of launching interactive TUI"
         )]
         raw: bool,
+        #[arg(long, help = "Output raw JSONL audit records")]
+        json: bool,
     },
-    #[command(about = "Run the desktop system tray indicator")]
-    Tray,
+    #[command(about = "Run or manage the desktop system tray indicator")]
+    Tray {
+        #[arg(
+            long,
+            conflicts_with = "status",
+            help = "Stop a running tray indicator"
+        )]
+        stop: bool,
+        #[arg(
+            long,
+            conflicts_with = "stop",
+            help = "Show tray indicator running status"
+        )]
+        status: bool,
+        #[arg(long, help = "Output tray status as JSON (with --status)")]
+        json: bool,
+    },
     #[command(about = "Generate shell completion script for bash, zsh, or fish")]
     Completion {
         #[arg(value_enum, help = "Shell to generate completions for")]
@@ -131,7 +173,7 @@ struct ExecArgs {
     #[arg(
         long,
         default_value_t = 60,
-        help = "Execution timeout in seconds (1..3600)"
+        help = "Execution timeout in seconds (1..3600; up to 86400 in Dangerous Mode)"
     )]
     timeout: u64,
     #[arg(long, default_value = "/", help = "Working directory")]
@@ -167,7 +209,24 @@ fn run() -> Result<i32, String> {
             duration,
             forever,
             quota,
+            danger_mode,
+            disable_guardrails,
+            accept_risk,
         } => {
+            let cleaned = cli_guardrails::validate_category_list(&disable_guardrails)?;
+            let has_bypass = danger_mode || !cleaned.is_empty();
+            let ack = if has_bypass {
+                let desc = if danger_mode {
+                    "Dangerous Mode (skip all guardrails)".to_string()
+                } else {
+                    format!("Disable categories: {}", cleaned.join(", "))
+                };
+                cli_guardrails::confirm_guardrail_risk(accept_risk, &desc)?;
+                true
+            } else {
+                false
+            };
+
             let mut p = Map::new();
             p.insert("forever".into(), json!(forever));
             if !forever {
@@ -175,6 +234,11 @@ fn run() -> Result<i32, String> {
             }
             if let Some(q) = quota {
                 p.insert("quota".into(), json!(q));
+            }
+            if has_bypass {
+                p.insert("danger_mode".into(), json!(danger_mode));
+                p.insert("disabled_categories".into(), json!(cleaned));
+                p.insert("acknowledge_risk".into(), json!(ack));
             }
             let res = management(cli.socket.as_deref(), "arm", p)?;
             if res == 0 {
@@ -184,6 +248,9 @@ fn run() -> Result<i32, String> {
         }
         Commands::Disarm => management(cli.socket.as_deref(), "disarm", Map::new()),
         Commands::Extend { seconds, quota } => extend_cli(cli.socket.as_deref(), seconds, quota),
+        Commands::Guardrails { action } => {
+            cli_guardrails::guardrails_cli(cli.socket.as_deref(), action)
+        }
         Commands::Install { completions } => installer::install(completions),
         Commands::Uninstall { purge } => installer::uninstall(purge),
         Commands::Completion { shell } => {
@@ -200,8 +267,16 @@ fn run() -> Result<i32, String> {
         ),
         Commands::Exec(args) => exec_cli(cli.socket.as_deref(), args),
         Commands::Mcp => mcp::mcp(cli.socket.as_deref()),
-        Commands::Log { limit, raw } => log_cli(cli.socket.as_deref(), limit, raw),
-        Commands::Tray => tray::run_tray(&resolve_socket(cli.socket.as_deref())),
+        Commands::Log { limit, raw, json } => log_cli(cli.socket.as_deref(), limit, raw, json),
+        Commands::Tray { stop, status, json } => {
+            if stop {
+                tray::stop_tray()
+            } else if status {
+                tray::print_tray_status(json)
+            } else {
+                tray::run_tray(&resolve_socket(cli.socket.as_deref()))
+            }
+        }
     }
 }
 
@@ -224,9 +299,9 @@ fn status_cli(path: Option<&Path>, json_output: bool) -> Result<i32, String> {
     management(path, "status", Map::new())
 }
 
-fn log_cli(path: Option<&Path>, limit: usize, raw: bool) -> Result<i32, String> {
+fn log_cli(path: Option<&Path>, limit: usize, raw: bool, json_output: bool) -> Result<i32, String> {
     let socket = resolve_socket(path);
-    if !raw && std::io::stdout().is_terminal() {
+    if !raw && !json_output && std::io::stdout().is_terminal() {
         return tui::run_log_viewer(&socket, limit.max(100));
     }
     let mut params = Map::new();
@@ -241,6 +316,12 @@ fn log_cli(path: Option<&Path>, limit: usize, raw: bool) -> Result<i32, String> 
         .as_array()
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
         .unwrap_or_default();
+    if json_output {
+        for line in lines {
+            println!("{line}");
+        }
+        return Ok(0);
+    }
     if lines.is_empty() {
         println!("No audit records found.");
         return Ok(0);
@@ -342,6 +423,27 @@ fn management(
                     println!("{label}: {val}");
                 }
             }
+            if result["is_armed"].as_bool() == Some(true)
+                && let Ok(gr) = rpc(
+                    &socket,
+                    "guardrails_status",
+                    Map::new(),
+                    Duration::from_secs(5),
+                )
+                && let Some(gr_res) = gr.get("result")
+            {
+                if gr_res["danger_mode"].as_bool() == Some(true) {
+                    println!("Guardrails: Dangerous Mode (all guardrails skipped)");
+                } else if gr_res["partial_bypass"].as_bool() == Some(true) {
+                    let count = gr_res["disabled_categories"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    println!("Guardrails: Partial Bypass ({count} disabled)");
+                } else {
+                    println!("Guardrails: Full Protection");
+                }
+            }
             if result["state"] == "DISARMED" {
                 println!("Daemon is disarmed. Run 'agent-root-runner arm' to enable.");
             } else if result["forever"].as_bool() == Some(true) {
@@ -382,8 +484,8 @@ fn format_value(v: &Value) -> String {
 }
 
 fn exec_cli(path: Option<&Path>, args: ExecArgs) -> Result<i32, String> {
-    if !(1..=3600).contains(&args.timeout) {
-        return Err("--timeout must be in range 1..3600".into());
+    if !(1..=86_400).contains(&args.timeout) {
+        return Err("--timeout must be in range 1..86400".into());
     }
     let command_args = mcp::strip_leading_sudo_argv(&args.command);
     if command_args.is_empty() {

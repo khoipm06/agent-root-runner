@@ -17,13 +17,17 @@ use std::{io, path::Path, time::Duration};
 use crate::audit_view::{AuditEntry, Severity, parse_entries};
 use crate::rpc::rpc;
 
-fn severity_color(severity: Severity) -> Color {
+// Restrained terminal palette: neutral ink carries structure; semantic color only encodes risk/outcome.
+const TUI_BORDER: Color = Color::DarkGray;
+const TUI_MUTED: Color = Color::DarkGray;
+const TUI_SECONDARY: Color = Color::Gray;
+
+fn severity_style(severity: Severity) -> Style {
     match severity {
-        Severity::Success => Color::Green,
-        Severity::Danger => Color::Red,
-        Severity::Warning => Color::Yellow,
-        Severity::Info => Color::Cyan,
-        Severity::Neutral => Color::Gray,
+        Severity::Danger => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        Severity::Warning => Style::default().fg(Color::Yellow),
+        Severity::Success => Style::default().fg(Color::Reset),
+        Severity::Info | Severity::Neutral => Style::default().fg(TUI_SECONDARY),
     }
 }
 
@@ -54,9 +58,34 @@ fn fetch_logs(socket: &Path, limit: usize) -> Result<Vec<AuditEntry>, String> {
     Ok(parse_entries(lines))
 }
 
+fn fetch_protection_tag(socket: &Path) -> Option<(&'static str, Style)> {
+    let resp = rpc(
+        socket,
+        "guardrails_status",
+        Map::new(),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    let res = resp.get("result")?;
+    if !res["is_armed"].as_bool().unwrap_or(false) {
+        return Some(("Disarmed", Style::default().fg(TUI_MUTED)));
+    }
+    if res["danger_mode"].as_bool().unwrap_or(false) {
+        Some((
+            "Armed · Dangerous Mode",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+    } else if res["partial_bypass"].as_bool().unwrap_or(false) {
+        Some(("Armed · Bypass", Style::default().fg(Color::Yellow)))
+    } else {
+        Some(("Armed · Protected", Style::default().fg(TUI_SECONDARY)))
+    }
+}
+
 pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
     let mut entries = fetch_logs(socket, limit)?;
-    let mut status_msg = format!("Loaded {} audit entries (newest first)", entries.len());
+    let mut protection_tag = fetch_protection_tag(socket);
+    let mut status_msg = format!("{} entries (newest first)", entries.len());
 
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
@@ -75,7 +104,7 @@ pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
 
     loop {
         terminal
-            .draw(|f| draw_ui(f, &entries, &mut table_state, &status_msg))
+            .draw(|f| draw_ui(f, &entries, &mut table_state, &status_msg, protection_tag))
             .map_err(|e| format!("Draw error: {e}"))?;
 
         if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())?
@@ -131,7 +160,8 @@ pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
                 KeyCode::Char('r') => match fetch_logs(socket, limit) {
                     Ok(new_entries) => {
                         entries = new_entries;
-                        status_msg = format!("Refreshed: {} entries", entries.len());
+                        protection_tag = fetch_protection_tag(socket);
+                        status_msg = format!("Refreshed · {} entries", entries.len());
                         if entries.is_empty() {
                             table_state.select(None);
                         } else {
@@ -151,7 +181,27 @@ pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
     Ok(0)
 }
 
-fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, status_msg: &str) {
+fn neutral_block(title: Option<&'static str>) -> Block<'static> {
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(TUI_BORDER));
+    if let Some(t) = title {
+        b.title(Span::styled(
+            t,
+            Style::default().add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        b
+    }
+}
+
+fn draw_ui(
+    f: &mut Frame,
+    entries: &[AuditEntry],
+    table_state: &mut TableState,
+    status_msg: &str,
+    protection_tag: Option<(&'static str, Style)>,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -162,49 +212,43 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
         ])
         .split(f.area());
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " Agent Root Runner — Audit Inspector ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" | "),
-        Span::styled(status_msg, Style::default().fg(Color::DarkGray)),
-    ]))
-    .block(Block::default().borders(Borders::ALL));
+    let mut header_spans = vec![Span::styled(
+        " Agent Root Runner · Audit Log ",
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if let Some((label, style)) = protection_tag {
+        header_spans.push(Span::styled("· ", Style::default().fg(TUI_MUTED)));
+        header_spans.push(Span::styled(label, style));
+        header_spans.push(Span::raw(" "));
+    }
+    header_spans.push(Span::styled("· ", Style::default().fg(TUI_MUTED)));
+    header_spans.push(Span::styled(status_msg, Style::default().fg(TUI_SECONDARY)));
+    let header = Paragraph::new(Line::from(header_spans)).block(neutral_block(None));
     f.render_widget(header, chunks[0]);
 
-    let header_cells = [
-        "Timestamp (UTC)",
-        "Event Type",
-        "Result",
-        "UID/PID",
-        "Command",
-    ]
-    .into_iter()
-    .map(|h| {
-        Cell::from(h).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    });
+    let header_cells = ["Timestamp (UTC)", "Event", "Outcome", "UID/PID", "Command"]
+        .into_iter()
+        .map(|h| {
+            Cell::from(h).style(
+                Style::default()
+                    .fg(TUI_SECONDARY)
+                    .add_modifier(Modifier::BOLD),
+            )
+        });
     let table_header = Row::new(header_cells).height(1).bottom_margin(1);
 
     let rows = entries.iter().map(|item| {
-        let color = severity_color(item.severity);
+        let sev = severity_style(item.severity);
         let cmd_preview = if item.command.is_empty() {
             "-".to_string()
         } else {
             item.command.replace('\n', " ")
         };
         Row::new(vec![
-            Cell::from(item.time_short.as_str()).style(Style::default().fg(Color::DarkGray)),
-            Cell::from(item.event_type.as_str())
-                .style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
-            Cell::from(item.status_badge.as_str()).style(Style::default().fg(color)),
-            Cell::from(item.uid_pid.as_str()),
+            Cell::from(item.time_short.as_str()).style(Style::default().fg(TUI_MUTED)),
+            Cell::from(item.event_type.as_str()).style(sev),
+            Cell::from(item.status_badge.as_str()).style(sev),
+            Cell::from(item.uid_pid.as_str()).style(Style::default().fg(TUI_SECONDARY)),
             Cell::from(cmd_preview),
         ])
     });
@@ -219,18 +263,9 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
 
     let table = Table::new(rows, widths)
         .header(table_header)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Audit Events "),
-        )
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▶ ");
+        .block(neutral_block(Some(" Events ")))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("› ");
 
     f.render_stateful_widget(table, chunks[1], table_state);
 
@@ -245,43 +280,21 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
     };
 
     let detail = Paragraph::new(detail_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Event Details "),
-        )
+        .block(neutral_block(Some(" Selected Record ")))
         .wrap(Wrap { trim: false });
     f.render_widget(detail, chunks[2]);
 
+    let key_style = Style::default().add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(TUI_SECONDARY);
     let footer = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " ↑/↓, j/k ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Navigate  "),
-        Span::styled(
-            " PgUp/PgDn ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Page  "),
-        Span::styled(
-            " r ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Refresh  "),
-        Span::styled(
-            " q/Esc ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Quit"),
+        Span::styled(" j/k ↑/↓ ", key_style),
+        Span::styled("Navigate   ", desc_style),
+        Span::styled("PgUp/PgDn ", key_style),
+        Span::styled("Page   ", desc_style),
+        Span::styled("r ", key_style),
+        Span::styled("Refresh   ", desc_style),
+        Span::styled("q/Esc ", key_style),
+        Span::styled("Quit", desc_style),
     ]));
     f.render_widget(footer, chunks[3]);
 }
@@ -291,36 +304,35 @@ fn format_entry_details(entry: &AuditEntry) -> Vec<Line<'static>> {
         return vec![Line::from(entry.raw.clone())];
     };
     let mut lines = Vec::new();
-    let color = severity_color(entry.severity);
+    let sev = severity_style(entry.severity);
 
-    let kv = |label: &str, v: String, val_color: Color| {
+    let kv = |label: &str, v: String, val_style: Style| {
         Line::from(vec![
-            Span::styled(
-                format!("{label:<14}: "),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(v, Style::default().fg(val_color)),
+            Span::styled(format!("{label:<14} "), Style::default().fg(TUI_MUTED)),
+            Span::styled(v, val_style),
         ])
     };
 
     lines.push(kv(
-        "Event Type",
+        "Event",
         format!(
             "{} ({})",
             entry.event_type,
             val["event_id"].as_str().unwrap_or("-")
         ),
-        color,
+        sev,
     ));
     lines.push(kv(
         "Timestamp",
         val["timestamp"].as_str().unwrap_or("-").to_string(),
-        Color::White,
+        Style::default(),
     ));
     if let Some(sid) = val["session_id"].as_str() {
-        lines.push(kv("Session ID", sid.to_string(), Color::Cyan));
+        lines.push(kv(
+            "Session ID",
+            sid.to_string(),
+            Style::default().fg(TUI_SECONDARY),
+        ));
     }
     lines.push(kv(
         "Caller",
@@ -340,37 +352,50 @@ fn format_entry_details(entry: &AuditEntry) -> Vec<Line<'static>> {
                 .unwrap_or_else(|| "-".into()),
             val["comm"].as_str().unwrap_or("-"),
         ),
-        Color::White,
+        Style::default(),
     ));
 
     if !entry.command.is_empty() {
-        lines.push(kv("Command", entry.command.clone(), Color::LightGreen));
+        lines.push(kv("Command", entry.command.clone(), Style::default()));
     }
     if let Some(dec) = val["decision"].as_str() {
-        lines.push(kv("Decision", dec.to_string(), color));
+        lines.push(kv("Decision", dec.to_string(), sev));
     }
     if let Some(code) = val["exit_code"].as_i64() {
-        lines.push(kv("Exit Code", code.to_string(), color));
+        lines.push(kv("Exit Code", code.to_string(), sev));
     }
     if let Some(rule) = val["rule"].as_str().or_else(|| val["reason"].as_str()) {
-        lines.push(kv("Reason/Rule", rule.to_string(), color));
+        lines.push(kv("Rule / Reason", rule.to_string(), sev));
     }
-    if let Some(ms) = val["duration_ms"].as_u64() {
-        lines.push(kv("Duration", format!("{ms} ms"), Color::Gray));
+    if let Some(ms) = val["duration_ms"].as_f64() {
+        let formatted = if ms.fract().abs() < 0.005 {
+            format!("{ms:.0} ms")
+        } else {
+            format!("{ms:.2} ms")
+        };
+        lines.push(kv(
+            "Duration",
+            formatted,
+            Style::default().fg(TUI_SECONDARY),
+        ));
     }
     if let Some(err) = val["error"].as_str() {
-        lines.push(kv("Error", err.to_string(), Color::Red));
+        lines.push(kv(
+            "Error",
+            err.to_string(),
+            Style::default().fg(Color::Red),
+        ));
     }
 
     lines.push(Line::from(Span::styled(
-        "--- Raw Payload ---",
-        Style::default().fg(Color::DarkGray),
+        "Raw JSON",
+        Style::default().fg(TUI_MUTED),
     )));
     if let Ok(pretty) = serde_json::to_string_pretty(val) {
         for p in pretty.lines() {
             lines.push(Line::from(Span::styled(
                 p.to_string(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(TUI_MUTED),
             )));
         }
     }

@@ -68,6 +68,18 @@ pub fn parse_single_entry(raw: String) -> AuditEntry {
                 (false, true) => format!("+{q} cmd"),
                 _ => "extended".into(),
             }
+        } else if event_type == "GUARDRAILS_UPDATED" {
+            if val["danger_mode"].as_bool() == Some(true) {
+                "DANGER (all off)".into()
+            } else if let Some(arr) = val["disabled_categories"].as_array() {
+                if arr.is_empty() {
+                    "protected".into()
+                } else {
+                    format!("{} off", arr.len())
+                }
+            } else {
+                "updated".into()
+            }
         } else if let Some(r) = val["reason"].as_str() {
             r.to_string()
         } else {
@@ -80,17 +92,33 @@ pub fn parse_single_entry(raw: String) -> AuditEntry {
             || decision == Some("BLOCKED")
             || decision == Some("DENIED")
             || exit_code.is_some_and(|c| c != 0)
+            || (event_type == "GUARDRAILS_UPDATED" && val["danger_mode"].as_bool() == Some(true))
         {
             Severity::Danger
-        } else if event_type == "EXEC_RESULT" && exit_code == Some(0) || decision == Some("ALLOWED")
+        } else if event_type == "EXEC_RESULT" && exit_code == Some(0)
+            || decision == Some("ALLOWED")
+            || (event_type == "GUARDRAILS_UPDATED"
+                && val["danger_mode"].as_bool() != Some(true)
+                && val["disabled_categories"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty))
         {
             Severity::Success
-        } else if event_type == "ARM" || event_type == "ARM_EXTEND" {
-            Severity::Warning
-        } else if event_type == "DISARM"
-            || event_type == "DAEMON_START"
-            || event_type == "DAEMON_STOP"
+        } else if event_type == "ARM"
+            || event_type == "ARM_EXTEND"
+            || event_type == "GUARDRAILS_UPDATED"
+            || event_type == "EXEC_ABORTED"
         {
+            Severity::Warning
+        } else if matches!(
+            event_type.as_str(),
+            "DISARM"
+                | "TIMEOUT_LOCK"
+                | "QUOTA_LOCK"
+                | "QUOTA_REFUND"
+                | "DAEMON_START"
+                | "DAEMON_STOP"
+        ) {
             Severity::Info
         } else {
             Severity::Neutral
@@ -137,6 +165,9 @@ pub fn format_raw_line(line: &str) -> String {
         }
         if let Some(code) = exit_code {
             details.push_str(&format!(" exit={code}"));
+        }
+        if val["danger_mode"].as_bool() == Some(true) {
+            details.push_str(" danger_mode=true");
         }
         format!("[{ts}] {event}{details}")
     } else {

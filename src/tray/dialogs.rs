@@ -254,3 +254,64 @@ pub(super) fn send_desktop_notification(summary: &str, body: &str, urgency: &str
         body,
     ]));
 }
+
+pub(super) fn spawn_guardrails(socket: &Path, extra_args: &[&str]) {
+    let exe = resolve_executable_path();
+    let mut args = vec![exe.to_string_lossy().into_owned()];
+    if socket != Path::new("/run/agent-root-runner/runner.sock") {
+        args.push("--socket".to_string());
+        args.push(socket.to_string_lossy().into_owned());
+    }
+    args.push("guardrails".to_string());
+    for arg in extra_args {
+        args.push(arg.to_string());
+    }
+    let _ = spawn_reaped(Command::new("pkexec").args(&args));
+}
+
+pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
+    std::thread::spawn(move || {
+        let warning_text = "Enable Dangerous Mode for the active session?\n\n\
+            All 13 OS safety guardrails, environment filters, and child resource limits will be skipped until disarm.\n\
+            Confirm only if you accept full responsibility for agent actions in this session.";
+        let confirmed = if Path::new("/usr/bin/kdialog").exists() {
+            Command::new("kdialog")
+                .args([
+                    "--title",
+                    "Agent Root Runner — Dangerous Mode",
+                    "--warningyesno",
+                    warning_text,
+                    "--yes-label",
+                    "Accept & Enable",
+                    "--no-label",
+                    "Cancel",
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else if Path::new("/usr/bin/zenity").exists() {
+            Command::new("zenity")
+                .args([
+                    "--question",
+                    "--title=Agent Root Runner — Dangerous Mode",
+                    &format!("--text={warning_text}"),
+                    "--ok-label=Accept & Enable",
+                    "--cancel-label=Cancel",
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            send_desktop_notification(
+                "Agent Root Runner — Dangerous Mode",
+                "Run 'sudo agent-root-runner guardrails disable-all --accept-risk' in terminal.",
+                "normal",
+            );
+            false
+        };
+
+        if confirmed {
+            spawn_guardrails(&socket, &["disable-all", "--accept-risk"]);
+        }
+    });
+}

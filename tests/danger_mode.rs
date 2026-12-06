@@ -186,3 +186,203 @@ fn full_dangerous_mode_skips_ast_env_blacklist_and_child_rlimits_then_resets_cle
             .any(|v| v["event_type"] == "EXEC_ALLOWED" && v["danger_mode"] == true)
     );
 }
+
+#[test]
+fn cli_guardrails_check_subcommands_log_json_and_tray_flags_work_end_to_end() {
+    use common::BIN;
+    use std::process::{Command, Stdio};
+
+    // 1. `guardrails check` exits 0 for safe commands and 126 for blocked commands.
+    let ok_out = Command::new(BIN)
+        .args(["guardrails", "check", "--json", "--", "ls", "-la"])
+        .output()
+        .unwrap();
+    assert_eq!(ok_out.status.code(), Some(0));
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["allowed"], true);
+
+    let blocked_out = Command::new(BIN)
+        .args([
+            "guardrails",
+            "check",
+            "--json",
+            "--",
+            "chmod 777 /etc/shadow",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blocked_out.status.code(), Some(126));
+    let blocked_json: Value = serde_json::from_slice(&blocked_out.stdout).unwrap();
+    assert_eq!(blocked_json["allowed"], false);
+    assert_eq!(blocked_json["category"], "auth");
+    assert_eq!(blocked_json["rule"], "RULE_AUTH_FILE_MUTATION");
+
+    let danger_check = Command::new(BIN)
+        .args([
+            "guardrails",
+            "check",
+            "--danger-mode",
+            "--json",
+            "--",
+            "chmod 777 /etc/shadow",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(danger_check.status.code(), Some(0));
+
+    // 2. Non-interactive CLI `arm --danger-mode` without `--accept-risk` fails closed (exit 1).
+    let h = Harness::start(true);
+    let refused = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["arm", "--duration", "30", "--danger-mode"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+
+    // With `--accept-risk`, CLI `arm --danger-mode` succeeds (isolate XDG_RUNTIME_DIR so tray check doesn't touch host).
+    let accepted = Command::new(BIN)
+        .env("XDG_RUNTIME_DIR", &h.dir)
+        .env("SUDO_UID", "0")
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["arm", "--duration", "30", "--danger-mode", "--accept-risk"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        accepted.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+
+    // `status --json` strictly keeps 16 keys while `status` plain text displays Guardrails line.
+    let status_json_out = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let status_json: Value = serde_json::from_slice(&status_json_out.stdout).unwrap();
+    assert_eq!(status_json.as_object().unwrap().len(), 16);
+
+    let status_txt_out = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status_txt_out.stdout).contains("Guardrails: Dangerous Mode"),
+        "{}",
+        String::from_utf8_lossy(&status_txt_out.stdout)
+    );
+
+    // `guardrails disable auth` while already in Dangerous Mode must keep all 13 categories disabled.
+    let disable_during_danger = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["guardrails", "disable", "auth", "--accept-risk"])
+        .output()
+        .unwrap();
+    assert_eq!(disable_during_danger.status.code(), Some(0));
+    let still_danger_out = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["guardrails", "status", "--json"])
+        .output()
+        .unwrap();
+    let still_danger: Value = serde_json::from_slice(&still_danger_out.stdout).unwrap();
+    assert_eq!(
+        still_danger["danger_mode"], true,
+        "disabling a category during Dangerous Mode must not re-enable the remaining 12 categories"
+    );
+
+    // Invalid category names fail immediately before confirmation.
+    let bad_cat = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["guardrails", "disable", "not_a_real_category"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad_cat.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_cat.stderr).contains("Unknown guardrail category"),
+        "{}",
+        String::from_utf8_lossy(&bad_cat.stderr)
+    );
+
+    for subcmd in ["disable", "enable"] {
+        let blank_cat = Command::new(BIN)
+            .arg("--socket")
+            .arg(&h.socket)
+            .args(["guardrails", subcmd, ","])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(blank_cat.status.code(), Some(1), "{subcmd}");
+    }
+
+    // `guardrails enable auth` transitions from Dangerous Mode to 12-category partial bypass.
+    let enable_auth = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["guardrails", "enable", "auth"])
+        .output()
+        .unwrap();
+    assert_eq!(enable_auth.status.code(), Some(0));
+
+    let gr_status = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["guardrails", "status", "--json"])
+        .output()
+        .unwrap();
+    let gr_val: Value = serde_json::from_slice(&gr_status.stdout).unwrap();
+    assert_eq!(gr_val["danger_mode"], false);
+    assert_eq!(gr_val["partial_bypass"], true);
+    assert_eq!(gr_val["disabled_categories"].as_array().unwrap().len(), 12);
+
+    // `guardrails reset` restores full protection.
+    let reset = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["guardrails", "reset"])
+        .output()
+        .unwrap();
+    assert_eq!(reset.status.code(), Some(0));
+
+    // `log --json` emits valid JSONL lines.
+    let log_json = Command::new(BIN)
+        .arg("--socket")
+        .arg(&h.socket)
+        .args(["log", "--json", "--limit", "10"])
+        .output()
+        .unwrap();
+    assert_eq!(log_json.status.code(), Some(0));
+    let log_lines: Vec<Value> = String::from_utf8_lossy(&log_json.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(!log_lines.is_empty());
+
+    // `tray --status --json` and `tray --stop` work cleanly in isolated XDG_RUNTIME_DIR.
+    let tray_st = Command::new(BIN)
+        .env("XDG_RUNTIME_DIR", &h.dir)
+        .args(["tray", "--status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(tray_st.status.code(), Some(0));
+    let tray_val: Value = serde_json::from_slice(&tray_st.stdout).unwrap();
+    assert_eq!(tray_val["running"], false);
+
+    let tray_stop = Command::new(BIN)
+        .env("XDG_RUNTIME_DIR", &h.dir)
+        .args(["tray", "--stop"])
+        .output()
+        .unwrap();
+    assert_eq!(tray_stop.status.code(), Some(0));
+}

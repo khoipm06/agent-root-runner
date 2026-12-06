@@ -212,6 +212,16 @@ pub fn install(completions: bool) -> Result<i32, String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("install requires root. Run with sudo.".into());
     }
+    let invoker = invoking_user_info();
+    let tray_was_running = invoker
+        .as_ref()
+        .is_some_and(|u| crate::tray::has_running_tray_for_uid(u.uid));
+    let preserved_tray_env = invoker
+        .as_ref()
+        .filter(|_| tray_was_running)
+        .map(|u| crate::tray::capture_tray_env_for_uid(u.uid))
+        .unwrap_or_default();
+
     let raw_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dest = Path::new(BIN_PATH);
     let resolved = sanitize_exe_path(Some(&raw_exe), dest);
@@ -255,7 +265,7 @@ pub fn install(completions: bool) -> Result<i32, String> {
     write_secure(autostart, AUTOSTART_DESKTOP.as_bytes(), 0o644)?;
     println!("Installed autostart desktop entry: {AUTOSTART_PATH}");
 
-    if let Some(invoker) = invoking_user_info() {
+    if let Some(ref invoker) = invoker {
         let user_entry = invoker
             .home
             .join(".config/autostart/agent-root-runner-tray.desktop");
@@ -298,6 +308,13 @@ pub fn install(completions: bool) -> Result<i32, String> {
         return Err("agent-root-runner.service is not active after start".into());
     }
     println!("agent-root-runner.service is active.");
+
+    if let Some(ref invoker) = invoker
+        && (tray_was_running || crate::tray::has_running_tray_for_uid(invoker.uid))
+    {
+        crate::tray::restart_tray_for_uid(invoker.uid, &preserved_tray_env);
+        println!("Restarted user system tray indicator.");
+    }
     Ok(0)
 }
 
@@ -307,6 +324,13 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
     }
     let _ = systemctl(&["stop", "agent-root-runner.service"]);
     let _ = systemctl(&["disable", "agent-root-runner.service"]);
+
+    let invoker = invoking_user_info();
+    if let Some(ref invoker) = invoker
+        && crate::tray::stop_tray_for_uid(invoker.uid).unwrap_or(false)
+    {
+        println!("Stopped user system tray indicator.");
+    }
 
     remove_temp_entry(Path::new(BIN_TMP_PATH));
 
@@ -330,7 +354,7 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
         }
     }
 
-    if let Some(invoker) = invoking_user_info() {
+    if let Some(ref invoker) = invoker {
         let user_entry = invoker
             .home
             .join(".config/autostart/agent-root-runner-tray.desktop");
