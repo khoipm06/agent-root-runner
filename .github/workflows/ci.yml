@@ -25,9 +25,11 @@ jobs:
       - name: Set up toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Lint with clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run native unit and integration tests
         run: cargo test --locked --all-targets
 

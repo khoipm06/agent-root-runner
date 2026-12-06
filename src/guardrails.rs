@@ -600,8 +600,8 @@ fn tar_archive_path(args: &[String]) -> Option<String> {
         if let Some(path) = arg.strip_prefix("--file=") {
             return Some(path.to_string());
         }
-        let operation = if arg.starts_with('-') {
-            &arg[1..]
+        let operation = if let Some(stripped) = arg.strip_prefix('-') {
+            stripped
         } else if arg.contains('c') || arg.contains('r') || arg.contains('u') {
             arg.as_str()
         } else {
@@ -1084,9 +1084,7 @@ fn next_workdir(
     if target == "-" || target.contains('$') || target.contains('*') || target.contains('`') {
         return None;
     }
-    let Some(path) = analyzed_path(&target, current.as_deref()) else {
-        return None;
-    };
+    let path = analyzed_path(&target, current.as_deref())?;
     if can_change_to(&path) {
         Some(path)
     } else {
@@ -1214,17 +1212,17 @@ fn strip_line_continuations(s: &str) -> String {
                 i += 1;
             }
             State::Double => {
-                if c == '\\' {
-                    if let Some(&n) = cs.get(i + 1) {
-                        if n == '\n' {
-                            i += 2; // line continuation: drop both chars
-                            continue;
-                        }
-                        out.push(c);
-                        out.push(n);
-                        i += 2;
+                if c == '\\'
+                    && let Some(&n) = cs.get(i + 1)
+                {
+                    if n == '\n' {
+                        i += 2; // line continuation: drop both chars
                         continue;
                     }
+                    out.push(c);
+                    out.push(n);
+                    i += 2;
+                    continue;
                 }
                 out.push(c);
                 if c == '"' {
@@ -1478,8 +1476,7 @@ fn sed_scripts(args: &[String]) -> Option<Vec<String>> {
         if !options_end && arg.starts_with('-') && arg.len() > 1 {
             let mut chars = arg[1..].chars();
             let mut consumed_next = false;
-            loop {
-                let Some(opt) = chars.next() else { break };
+            while let Some(opt) = chars.next() {
                 match opt {
                     'e' => {
                         let rest: String = chars.collect();
@@ -1798,7 +1795,7 @@ fn decode_ansi_c(cs: &[char]) -> (String, usize, bool) {
             'c' => {
                 // \cX control character; \c followed by newline ends the word.
                 match cs.get(i) {
-                    Some(&x) if x == '\n' => return (out, i + 1, true),
+                    Some(&'\n') => return (out, i + 1, true),
                     Some(&x) => {
                         i += 1;
                         let code = (x as u32) & 0x1f;
@@ -2237,23 +2234,23 @@ fn unwrap(c: &mut Cmd, depth: u8) {
         }
         return;
     }
-    if SHELLS.contains(&e) {
-        if let Some(i) = a.iter().position(|x| {
+    if SHELLS.contains(&e)
+        && let Some(i) = a.iter().position(|x| {
             x == "-c"
                 || x == "-e"
                 || x.starts_with('-')
                     && !x.starts_with("--")
                     && (x[1..].contains('c')
                         || ["perl", "ruby", "node"].contains(&e) && x[1..].contains('e'))
-        }) {
-            let mut j = i + 1;
-            if a.get(j).is_some_and(|x| x == "--") {
-                j += 1
-            }
-            if let Some(inner) = a.get(j) {
-                c.inner.extend(parse_chain_at(inner, c.cwd.as_deref()));
-                return;
-            }
+        })
+    {
+        let mut j = i + 1;
+        if a.get(j).is_some_and(|x| x == "--") {
+            j += 1
+        }
+        if let Some(inner) = a.get(j) {
+            c.inner.extend(parse_chain_at(inner, c.cwd.as_deref()));
+            return;
         }
     }
     if e == "eval" {
@@ -2725,13 +2722,13 @@ fn propagate_env(command: &mut Cmd, inherited: &[(String, String)]) {
             command.env.push((name.clone(), value.clone()));
         }
     }
-    if !command.script_checked {
-        if let Some(script) = inspect_shebang_script(command) {
-            command.script_checked = true;
-            match script {
-                Ok(commands) => command.inner.extend(commands),
-                Err(()) => command.unresolved = true,
-            }
+    if !command.script_checked
+        && let Some(script) = inspect_shebang_script(command)
+    {
+        command.script_checked = true;
+        match script {
+            Ok(commands) => command.inner.extend(commands),
+            Err(()) => command.unresolved = true,
         }
     }
     for inner in &mut command.inner {
@@ -2814,10 +2811,10 @@ fn effective_executable_names(command: &Cmd) -> Vec<String> {
                 names.push(name);
             }
         }
-        if let Some(name) = cached_interpreter_signature(&canonical) {
-            if !names.iter().any(|present| present == &name) {
-                names.push(name);
-            }
+        if let Some(name) = cached_interpreter_signature(&canonical)
+            && !names.iter().any(|present| present == &name)
+        {
+            names.push(name);
         }
     }
     names
@@ -2843,12 +2840,11 @@ fn cached_interpreter_signature(path: &Path) -> Option<String> {
         metadata.mtime_nsec(),
     );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock() {
-        if let Some(entry) = cache.get(path) {
-            if (entry.0, entry.1, entry.2, entry.3, entry.4) == identity {
-                return entry.5.clone();
-            }
-        }
+    if let Ok(cache) = cache.lock()
+        && let Some(entry) = cache.get(path)
+        && (entry.0, entry.1, entry.2, entry.3, entry.4) == identity
+    {
+        return entry.5.clone();
     }
 
     let file = fs::File::open(path).ok()?;
@@ -3366,25 +3362,25 @@ fn resolve_existing_symlinks(path: &Path) -> PathBuf {
             continue;
         }
         let candidate = resolved.join(&component);
-        if let Ok(metadata) = fs::symlink_metadata(&candidate) {
-            if metadata.file_type().is_symlink() {
-                links += 1;
-                if links > 40 {
-                    return candidate;
+        if let Ok(metadata) = fs::symlink_metadata(&candidate)
+            && metadata.file_type().is_symlink()
+        {
+            links += 1;
+            if links > 40 {
+                return candidate;
+            }
+            if let Ok(target) = fs::read_link(&candidate) {
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
                 }
-                if let Ok(target) = fs::read_link(&candidate) {
-                    if target.is_absolute() {
-                        resolved = PathBuf::from("/");
-                    }
-                    let mut target_components = target
-                        .components()
-                        .map(|part| part.as_os_str().to_os_string())
-                        .collect::<Vec<_>>();
-                    for part in target_components.drain(..).rev() {
-                        pending.push_front(part);
-                    }
-                    continue;
+                let mut target_components = target
+                    .components()
+                    .map(|part| part.as_os_str().to_os_string())
+                    .collect::<Vec<_>>();
+                for part in target_components.drain(..).rev() {
+                    pending.push_front(part);
                 }
+                continue;
             }
         }
         resolved.push(component);
@@ -3735,19 +3731,19 @@ fn adddev(h: &mut HashSet<String>, s: &str, sysfs: &Path) {
     // A mounted partition protects its containing whole disk as well. In
     // sysfs, a partition's canonical directory is nested under its parent
     // block device (e.g. .../sda/sda2).
-    if let Ok(real_sysfs) = fs::canonicalize(sysfs.join(&nm)) {
-        if let Some(parent) = real_sysfs.parent().and_then(Path::file_name) {
-            let parent = parent.to_string_lossy();
-            if sysfs.join(parent.as_ref()).exists() {
-                let parent_dev = format!("/dev/{parent}");
-                h.insert(parent_dev.clone());
-                h.insert(
-                    fs::canonicalize(&parent_dev)
-                        .unwrap_or_else(|_| PathBuf::from(parent_dev))
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
+    if let Ok(real_sysfs) = fs::canonicalize(sysfs.join(&nm))
+        && let Some(parent) = real_sysfs.parent().and_then(Path::file_name)
+    {
+        let parent = parent.to_string_lossy();
+        if sysfs.join(parent.as_ref()).exists() {
+            let parent_dev = format!("/dev/{parent}");
+            h.insert(parent_dev.clone());
+            h.insert(
+                fs::canonicalize(&parent_dev)
+                    .unwrap_or_else(|_| PathBuf::from(parent_dev))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
 }
@@ -3771,10 +3767,10 @@ fn protected(s: &str, h: &HashSet<String>, cwd: Option<&Path>) -> bool {
         return false;
     }
     let mut c = vec![n.clone()];
-    if let Some(path) = resolved.as_ref() {
-        if path != &n {
-            c.push(path.clone());
-        }
+    if let Some(path) = resolved.as_ref()
+        && path != &n
+    {
+        c.push(path.clone());
     }
     let derived = c.iter().any(|path| path.starts_with("/dev/"));
     if !n.starts_with('/')
@@ -3876,14 +3872,14 @@ fn storage(c: &Cmd) -> Option<Verdict> {
     }
     if c.exe == "dd" {
         for x in &c.args {
-            if let Some(t) = x.strip_prefix("of=") {
-                if chk(t.trim_matches(['"', '\''])) {
-                    return result(
-                        "RULE_BLOCK_DEV_RAW_WRITE",
-                        "storage",
-                        format!("Raw write to protected block device {t} blocked"),
-                    );
-                }
+            if let Some(t) = x.strip_prefix("of=")
+                && chk(t.trim_matches(['"', '\'']))
+            {
+                return result(
+                    "RULE_BLOCK_DEV_RAW_WRITE",
+                    "storage",
+                    format!("Raw write to protected block device {t} blocked"),
+                );
             }
         }
     }
@@ -4160,14 +4156,12 @@ fn network(c: &Cmd) -> Option<Verdict> {
                 );
             }
         }
-        "firewall-cmd" => {
-            if a.iter().any(|x| x == "--panic-on") {
-                return result(
-                    "RULE_NETWORK_ISOLATION",
-                    "network",
-                    format!("Activating firewall panic mode blocked: {}", c.raw),
-                );
-            }
+        "firewall-cmd" if a.iter().any(|x| x == "--panic-on") => {
+            return result(
+                "RULE_NETWORK_ISOLATION",
+                "network",
+                format!("Activating firewall panic mode blocked: {}", c.raw),
+            );
         }
         _ => (),
     }
@@ -4270,14 +4264,12 @@ fn bootloader(c: &Cmd) -> Option<Verdict> {
                 );
             }
         }
-        "modprobe" => {
-            if a.iter().any(|x| x == "-r" || x == "--remove") {
-                return result(
-                    "RULE_BOOTLOADER_TAMPERING",
-                    "bootloader",
-                    format!("Kernel module removal blocked: {}", c.raw),
-                );
-            }
+        "modprobe" if a.iter().any(|x| x == "-r" || x == "--remove") => {
+            return result(
+                "RULE_BOOTLOADER_TAMPERING",
+                "bootloader",
+                format!("Kernel module removal blocked: {}", c.raw),
+            );
         }
         _ => (),
     }
@@ -4292,7 +4284,7 @@ static GRUB_CONFIG_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/boot/grub[^/]*/grub\.cfg$").unwrap());
 fn boot_config_path_normalized(n: &str) -> bool {
     ["/etc/fstab", "/etc/default/grub", "/etc/kernel/cmdline"].contains(&n)
-        || GRUB_CONFIG_PATTERN.is_match(&n)
+        || GRUB_CONFIG_PATTERN.is_match(n)
 }
 fn boot_config(c: &Cmd) -> Option<Verdict> {
     const RULE: &str = "RULE_BOOT_CONFIG_INTEGRITY";
@@ -4754,9 +4746,9 @@ fn persistence_path_normalized(n: &str) -> bool {
         return false;
     }
     if n.starts_with("/usr/lib/systemd/system/")
-        || SYSTEMD_UNIT_PATTERN.is_match(&n)
-        || CRON_D_PATTERN.is_match(&n)
-        || PROFILE_D_PATTERN.is_match(&n)
+        || SYSTEMD_UNIT_PATTERN.is_match(n)
+        || CRON_D_PATTERN.is_match(n)
+        || PROFILE_D_PATTERN.is_match(n)
         || n == "/var/spool/cron"
         || n.starts_with("/var/spool/cron/")
     {
@@ -4776,7 +4768,7 @@ fn persistence_path_normalized(n: &str) -> bool {
     {
         return true;
     }
-    PROTECTED_LOG_PATTERN.is_match(&n)
+    PROTECTED_LOG_PATTERN.is_match(n)
         || n.starts_with("/var/log/audit/")
         || n.starts_with("/var/log/agent-root-runner/")
 }
@@ -4867,17 +4859,17 @@ fn mount(c: &Cmd) -> Option<Verdict> {
         "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/var", "/boot", "/opt",
         "/sysroot", "/home", "/root",
     ];
-    if c.exe == "mount" {
-        if let Some(t) = c.args.iter().rev().find(|x| !x.starts_with('-')) {
-            let paths = absnorm_variants(t, c.cwd.as_deref());
-            if paths.iter().any(|n| targets.contains(&n.as_str())) {
-                let n = paths.last().map(String::as_str).unwrap_or(t);
-                return result(
-                    "RULE_MOUNT_INTEGRITY",
-                    "mount_integrity",
-                    format!("Mount targeting critical path {n:?} blocked"),
-                );
-            }
+    if c.exe == "mount"
+        && let Some(t) = c.args.iter().rev().find(|x| !x.starts_with('-'))
+    {
+        let paths = absnorm_variants(t, c.cwd.as_deref());
+        if paths.iter().any(|n| targets.contains(&n.as_str())) {
+            let n = paths.last().map(String::as_str).unwrap_or(t);
+            return result(
+                "RULE_MOUNT_INTEGRITY",
+                "mount_integrity",
+                format!("Mount targeting critical path {n:?} blocked"),
+            );
         }
     }
     if c.exe == "umount"

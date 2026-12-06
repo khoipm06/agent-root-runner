@@ -4,6 +4,7 @@ dist/
 
 # Local environment
 .env
+.pi/
 
 # Temporary and backup files
 *.bak

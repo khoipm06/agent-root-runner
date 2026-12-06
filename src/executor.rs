@@ -231,7 +231,7 @@ impl Executor {
         let rc = unsafe {
             libc::faccessat(
                 directory.as_raw_fd(),
-                b".\0".as_ptr() as *const libc::c_char,
+                c".".as_ptr(),
                 libc::R_OK | libc::X_OK,
                 libc::AT_EACCESS,
             )
@@ -347,10 +347,10 @@ impl Executor {
                 // process-tree sweep. For a non-root child the fork bomb
                 // is bounded to NPROC_FORK_MARGIN tasks above its uid's
                 // ambient count, sampled before the spawn.
-                if libc::geteuid() != 0 {
-                    if let Some(bound) = nproc_bound {
-                        set_limit("RLIMIT_NPROC", libc::RLIMIT_NPROC, bound, bound)?;
-                    }
+                if libc::geteuid() != 0
+                    && let Some(bound) = nproc_bound
+                {
+                    set_limit("RLIMIT_NPROC", libc::RLIMIT_NPROC, bound, bound)?;
                 }
                 set_limit("RLIMIT_CPU", libc::RLIMIT_CPU, cpu_soft, cpu_hard)?;
                 set_limit(

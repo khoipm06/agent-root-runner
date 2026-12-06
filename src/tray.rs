@@ -1,7 +1,10 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use ksni::blocking::TrayMethods;
@@ -72,57 +75,156 @@ pub fn is_tray_running_for_uid(uid: u32) -> bool {
     }
 }
 
-fn get_username_by_uid(uid: u32) -> Option<String> {
+struct UserPasswd {
+    uid: u32,
+    gid: u32,
+    name: String,
+    home: PathBuf,
+}
+
+fn supplementary_groups_for_user(name: &str, primary_gid: u32) -> Vec<libc::gid_t> {
+    let Ok(c_name) = std::ffi::CString::new(name) else {
+        return vec![primary_gid];
+    };
+    let mut ngroups: libc::c_int = 32;
+    let mut groups = vec![0 as libc::gid_t; ngroups as usize];
+    let rc = unsafe {
+        libc::getgrouplist(
+            c_name.as_ptr(),
+            primary_gid,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if rc == -1 && ngroups > 0 {
+        groups.resize(ngroups as usize, 0);
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                c_name.as_ptr(),
+                primary_gid,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc2 >= 0 {
+            groups.truncate(ngroups as usize);
+            return groups;
+        }
+    } else if rc >= 0 {
+        groups.truncate(ngroups as usize);
+        return groups;
+    }
+    vec![primary_gid]
+}
+
+fn get_user_by_uid(uid: u32) -> Option<UserPasswd> {
     unsafe {
         let passwd = libc::getpwuid(uid);
-        if !passwd.is_null() && !(*passwd).pw_name.is_null() {
-            Some(
-                std::ffi::CStr::from_ptr((*passwd).pw_name)
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        } else {
-            None
+        if passwd.is_null() || (*passwd).pw_name.is_null() || (*passwd).pw_dir.is_null() {
+            return None;
         }
+        let name = std::ffi::CStr::from_ptr((*passwd).pw_name)
+            .to_string_lossy()
+            .into_owned();
+        let home = PathBuf::from(
+            std::ffi::CStr::from_ptr((*passwd).pw_dir)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        Some(UserPasswd {
+            uid,
+            gid: (*passwd).pw_gid,
+            name,
+            home,
+        })
     }
 }
 
+pub(crate) fn spawn_reaped(cmd: &mut Command) -> io::Result<()> {
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub fn ensure_tray_running() {
-    let (target_uid, target_user) = if let Ok(sudo_uid) = std::env::var("SUDO_UID") {
-        let uid: u32 = sudo_uid.parse().unwrap_or(0);
-        let user = std::env::var("SUDO_USER")
-            .ok()
-            .or_else(|| get_username_by_uid(uid));
-        (uid, user)
+    let target_uid = if let Ok(sudo_uid) = std::env::var("SUDO_UID") {
+        sudo_uid.parse::<u32>().unwrap_or(0)
     } else if let Ok(pk_uid) = std::env::var("PKEXEC_UID") {
-        let uid: u32 = pk_uid.parse().unwrap_or(0);
-        let user = get_username_by_uid(uid);
-        (uid, user)
+        pk_uid.parse::<u32>().unwrap_or(0)
     } else {
-        (unsafe { libc::getuid() }, None)
+        unsafe { libc::getuid() }
     };
 
-    if target_uid != 0 && is_tray_running_for_uid(target_uid) {
+    if target_uid == 0 || is_tray_running_for_uid(target_uid) {
         return;
     }
 
-    if let Some(user) = target_user {
-        if let Err(e) = Command::new("su")
-            .args([
-                "-",
-                &user,
-                "-c",
-                "nohup /usr/local/bin/agent-root-runner tray &",
-            ])
-            .spawn()
-        {
-            eprintln!("Warning: failed to spawn tray indicator: {e}");
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/agent-root-runner"));
+    let mut cmd = Command::new(exe);
+    cmd.arg("tray")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let runtime_dir = PathBuf::from(format!("/run/user/{target_uid}"));
+    if runtime_dir.is_dir() {
+        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+        let bus = runtime_dir.join("bus");
+        if bus.exists() {
+            cmd.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", bus.display()),
+            );
         }
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            for candidate in ["wayland-0", "wayland-1"] {
+                if fs::symlink_metadata(runtime_dir.join(candidate))
+                    .is_ok_and(|m| m.file_type().is_socket())
+                {
+                    cmd.env("WAYLAND_DISPLAY", candidate);
+                    break;
+                }
+            }
+        }
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    let drop_target = if euid == 0 {
+        let Some(pw) = get_user_by_uid(target_uid) else {
+            return;
+        };
+        let groups = supplementary_groups_for_user(&pw.name, pw.gid);
+        cmd.env("HOME", &pw.home)
+            .env("USER", &pw.name)
+            .env("LOGNAME", &pw.name);
+        Some((pw.uid, pw.gid, groups))
     } else {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-root-runner"));
-        if let Err(e) = Command::new(exe).arg("tray").spawn() {
-            eprintln!("Warning: failed to spawn tray indicator: {e}");
-        }
+        None
+    };
+
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = libc::setsid();
+            if let Some((uid, gid, ref groups)) = drop_target {
+                if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    if let Err(e) = spawn_reaped(&mut cmd) {
+        eprintln!("Warning: failed to spawn tray indicator: {e}");
     }
 }
 
@@ -243,17 +345,17 @@ impl ksni::Tray for RootRunnerTray {
             .into(),
         );
 
-        if self.armed {
-            if let Some(quota) = self.quota_remaining {
-                items.push(
-                    StandardItem {
-                        label: format!("Quota: {quota} remaining"),
-                        enabled: false,
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
+        if self.armed
+            && let Some(quota) = self.quota_remaining
+        {
+            items.push(
+                StandardItem {
+                    label: format!("Quota: {quota} remaining"),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
 
         items.push(MenuItem::Separator);
@@ -264,6 +366,7 @@ impl ksni::Tray for RootRunnerTray {
                 StandardItem {
                     label: "Extend (+5 minutes)".into(),
                     icon_name: "document-revert".into(),
+                    enabled: !self.forever,
                     activate: Box::new(move |_| {
                         spawn_extend(&sock_5, &["--seconds", "300"]);
                     }),
@@ -277,6 +380,7 @@ impl ksni::Tray for RootRunnerTray {
                 StandardItem {
                     label: "Extend (+15 minutes)".into(),
                     icon_name: "document-revert".into(),
+                    enabled: !self.forever,
                     activate: Box::new(move |_| {
                         spawn_extend(&sock_15, &["--seconds", "900"]);
                     }),
@@ -446,7 +550,7 @@ fn spawn_extend(socket: &Path, extra_args: &[&str]) {
     for arg in extra_args {
         args.push(arg.to_string());
     }
-    let _ = Command::new("pkexec").args(&args).spawn();
+    let _ = spawn_reaped(Command::new("pkexec").args(&args));
 }
 
 fn prompt_custom_arm(socket: PathBuf) {
@@ -484,11 +588,11 @@ fn prompt_custom_extend(socket: PathBuf) {
                     args.push("--seconds".to_string());
                     args.push(s.to_string());
                 }
-            } else if let Some(q) = quota {
-                if q > 0 {
-                    args.push("--quota".to_string());
-                    args.push(q.to_string());
-                }
+            } else if let Some(q) = quota
+                && q > 0
+            {
+                args.push("--quota".to_string());
+                args.push(q.to_string());
             }
             if !args.is_empty() {
                 let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -671,22 +775,20 @@ fn spawn_arm(socket: &Path, extra_args: &[&str]) {
     for arg in extra_args {
         args.push(arg.to_string());
     }
-    let _ = Command::new("pkexec").args(&args).spawn();
+    let _ = spawn_reaped(Command::new("pkexec").args(&args));
 }
 
 fn send_desktop_notification(summary: &str, body: &str, urgency: &str) {
-    let _ = Command::new("notify-send")
-        .args([
-            "-a",
-            "Agent Root Runner",
-            "-u",
-            urgency,
-            "-i",
-            "security-high",
-            summary,
-            body,
-        ])
-        .spawn();
+    let _ = spawn_reaped(Command::new("notify-send").args([
+        "-a",
+        "Agent Root Runner",
+        "-u",
+        urgency,
+        "-i",
+        "security-high",
+        summary,
+        body,
+    ]));
 }
 
 pub fn run_tray(socket: &Path) -> Result<i32, String> {
@@ -717,28 +819,29 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
 
         let resp = crate::rpc(&sock, "status", Map::new(), Duration::from_secs(2));
 
-        if let Ok(v) = &resp {
-            if let Some(res) = v.get("result") {
-                let is_armed = res["is_armed"].as_bool().unwrap_or(false);
-                let session_id = res["session_id"].as_str().map(|s| s.to_string());
-                if session_id != notified_session_id {
-                    notified_session_id = session_id;
-                    notified_expiry = false;
-                }
+        if let Ok(v) = &resp
+            && let Some(res) = v.get("result")
+        {
+            let is_armed = res["is_armed"].as_bool().unwrap_or(false);
+            let session_id = res["session_id"].as_str().map(|s| s.to_string());
+            if session_id != notified_session_id {
+                notified_session_id = session_id;
+                notified_expiry = false;
+            }
 
-                if is_armed && !res["forever"].as_bool().unwrap_or(false) {
-                    if let Some(rem) = res["remaining_seconds"].as_f64() {
-                        if rem <= 60.0 && !notified_expiry {
-                            send_desktop_notification(
-                                "Agent Root Runner: ARM Expiring Soon",
-                                "Privileged access will expire in less than 1 minute. Click tray to extend.",
-                                "critical",
-                            );
-                            notified_expiry = true;
-                        } else if rem > 60.0 {
-                            notified_expiry = false;
-                        }
-                    }
+            if is_armed
+                && !res["forever"].as_bool().unwrap_or(false)
+                && let Some(rem) = res["remaining_seconds"].as_f64()
+            {
+                if rem <= 60.0 && !notified_expiry {
+                    send_desktop_notification(
+                        "Agent Root Runner: ARM Expiring Soon",
+                        "Privileged access will expire in less than 1 minute. Click tray to extend.",
+                        "critical",
+                    );
+                    notified_expiry = true;
+                } else if rem > 60.0 {
+                    notified_expiry = false;
                 }
             }
         }
@@ -778,4 +881,81 @@ pub fn run_tray(socket: &Path) -> Result<i32, String> {
     }
 
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksni::Tray;
+
+    #[test]
+    fn spawn_reaped_reaps_short_lived_child_without_zombie() {
+        let marker = std::env::temp_dir().join(format!(
+            "arr-reap-{}-{}.pid",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!("printf '%s' \"$$\" > {}", marker.display()));
+        spawn_reaped(&mut cmd).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&marker);
+
+        while std::time::Instant::now() < deadline {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child pid {pid} remained un-reaped in /proc");
+    }
+
+    #[test]
+    fn forever_session_disables_time_extension_items_in_menu() {
+        let mut tray = RootRunnerTray::new(PathBuf::from("/tmp/arr-test.sock"));
+        tray.available = true;
+        tray.armed = true;
+        tray.forever = true;
+
+        let menu = tray.menu();
+        let mut checked = 0;
+        for item in menu {
+            if let MenuItem::Standard(std_item) = item
+                && (std_item.label == "Extend (+5 minutes)"
+                    || std_item.label == "Extend (+15 minutes)")
+            {
+                assert!(
+                    !std_item.enabled,
+                    "time extension '{}' should be disabled in forever mode",
+                    std_item.label
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn supplementary_group_lookup_includes_current_user_primary_gid() {
+        let uid = unsafe { libc::getuid() };
+        if let Some(pw) = get_user_by_uid(uid) {
+            let groups = supplementary_groups_for_user(&pw.name, pw.gid);
+            assert!(
+                groups.contains(&pw.gid),
+                "group list for {} should include primary gid {}",
+                pw.name,
+                pw.gid
+            );
+        }
+    }
 }

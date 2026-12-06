@@ -65,18 +65,17 @@ impl AuditLogger {
         // regular-file check below would never get a chance to run and the
         // daemon would hang at startup with no diagnostic. A missing path
         // falls through: open(2) below creates it.
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            if !metadata.is_file() {
-                return Err(format!(
-                    "Audit path is not a regular file: {}",
-                    path.display()
-                ));
-            }
+        if let Ok(metadata) = fs::symlink_metadata(&path)
+            && !metadata.is_file()
+        {
+            return Err(format!(
+                "Audit path is not a regular file: {}",
+                path.display()
+            ));
         }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .write(true)
             .mode(0o600)
             // O_NONBLOCK is a no-op for regular files but keeps a FIFO
             // raced in between the stat above and this open from blocking.

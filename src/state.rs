@@ -59,6 +59,13 @@ pub struct Admission {
 pub struct SpawnPermit<'a> {
     _guard: MutexGuard<'a, Inner>,
 }
+#[derive(Clone, Copy, Default)]
+struct AuditPeer<'a> {
+    pid: Option<i32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    comm: Option<&'a str>,
+}
 #[derive(Debug)]
 pub struct RpcError {
     pub code: i64,
@@ -128,19 +135,19 @@ impl StateMachine {
                 "extension must specify positive seconds and/or quota",
             ));
         }
-        if let Some(sec) = extra_seconds {
-            if sec == 0 || sec > MAX_DURATION_SECONDS {
-                return Err(RpcError::invalid(
-                    "extension seconds must be within 1..=86400",
-                ));
-            }
+        if let Some(sec) = extra_seconds
+            && (sec == 0 || sec > MAX_DURATION_SECONDS)
+        {
+            return Err(RpcError::invalid(
+                "extension seconds must be within 1..=86400",
+            ));
         }
-        if let Some(q) = extra_quota {
-            if q == 0 || q > 1_000_000 {
-                return Err(RpcError::invalid(
-                    "extension quota must be within 1..=1000000",
-                ));
-            }
+        if let Some(q) = extra_quota
+            && (q == 0 || q > 1_000_000)
+        {
+            return Err(RpcError::invalid(
+                "extension quota must be within 1..=1000000",
+            ));
         }
         let mut g = self
             .inner
@@ -200,10 +207,11 @@ impl StateMachine {
         if let Err(error) = self.emit_locked(
             &mut g,
             "ARM_EXTEND",
-            Some(pid),
-            Some(uid),
-            None,
-            None,
+            AuditPeer {
+                pid: Some(pid),
+                uid: Some(uid),
+                ..Default::default()
+            },
             object(&[
                 ("session_id", json!(sid)),
                 ("extension_seconds", json!(added_sec)),
@@ -318,10 +326,11 @@ impl StateMachine {
         if let Err(error) = self.emit_locked(
             &mut g,
             "ARM",
-            Some(pid),
-            Some(uid),
-            None,
-            None,
+            AuditPeer {
+                pid: Some(pid),
+                uid: Some(uid),
+                ..Default::default()
+            },
             object(&[
                 ("session_id", json!(id)),
                 ("forever", json!(forever)),
@@ -361,10 +370,10 @@ impl StateMachine {
         let audit = self.emit_locked(
             &mut g,
             "DISARM",
-            None,
-            Some(uid),
-            None,
-            None,
+            AuditPeer {
+                uid: Some(uid),
+                ..Default::default()
+            },
             object(&[
                 ("session_id", sid.clone().unwrap_or(Value::Null)),
                 ("reason", json!("MANUAL_DISARM")),
@@ -396,10 +405,7 @@ impl StateMachine {
         let audit = self.emit_locked(
             &mut g,
             "DAEMON_STOP",
-            None,
-            None,
-            None,
-            None,
+            AuditPeer::default(),
             object(&[
                 ("session_id", sid.unwrap_or(Value::Null)),
                 ("reason", json!("SHUTDOWN")),
@@ -470,10 +476,12 @@ impl StateMachine {
         let audit = self.emit_locked(
             &mut g,
             "EXEC_REJECTED",
-            Some(pid),
-            Some(uid),
-            Some(gid),
-            Some(comm),
+            AuditPeer {
+                pid: Some(pid),
+                uid: Some(uid),
+                gid: Some(gid),
+                comm: Some(comm),
+            },
             data,
         );
         if let Err(error) = audit {
@@ -525,10 +533,12 @@ impl StateMachine {
             let audit = self.emit_locked(
                 &mut g,
                 "EXEC_REJECTED",
-                Some(pid),
-                Some(uid),
-                Some(gid),
-                Some(comm),
+                AuditPeer {
+                    pid: Some(pid),
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    comm: Some(comm),
+                },
                 data,
             );
             if let Err(error) = audit {
@@ -556,18 +566,17 @@ impl StateMachine {
             return Err("Service is DISARMED. Run 'sudo agent-root-runner arm' to enable.".into());
         }
         let mut final_slot = false;
-        if let Some(s) = g.session.as_mut() {
-            if let Some(left) = s.left.as_mut() {
-                if *left == 0 {
-                    drop(g);
-                    return Err(
-                        "Execution quota exhausted. Re-arm with 'sudo agent-root-runner arm'."
-                            .into(),
-                    );
-                }
-                *left -= 1;
-                final_slot = *left == 0;
+        if let Some(s) = g.session.as_mut()
+            && let Some(left) = s.left.as_mut()
+        {
+            if *left == 0 {
+                drop(g);
+                return Err(
+                    "Execution quota exhausted. Re-arm with 'sudo agent-root-runner arm'.".into(),
+                );
             }
+            *left -= 1;
+            final_slot = *left == 0;
         }
         if final_slot {
             self.transition(&mut g, "QUOTA_EXHAUSTED", "QUOTA_LOCK", None)?;
@@ -666,9 +675,16 @@ impl StateMachine {
                     .unwrap_or(Value::Null),
             ),
         ]);
-        if let Err(error) =
-            self.emit_locked(&mut g, event_type, Some(pid), Some(uid), None, None, data)
-        {
+        if let Err(error) = self.emit_locked(
+            &mut g,
+            event_type,
+            AuditPeer {
+                pid: Some(pid),
+                uid: Some(uid),
+                ..Default::default()
+            },
+            data,
+        ) {
             drop(g);
             self.kill();
             return Err(format!("Cannot durably audit quota refund: {error}"));
@@ -717,7 +733,15 @@ impl StateMachine {
         }
         tag_exec_record(&g, event_type, &mut data);
         let result = self.emit_locked(
-            &mut g, event_type, peer_pid, peer_uid, peer_gid, peer_comm, data,
+            &mut g,
+            event_type,
+            AuditPeer {
+                pid: peer_pid,
+                uid: peer_uid,
+                gid: peer_gid,
+                comm: peer_comm,
+            },
+            data,
         );
         if result.is_err() {
             drop(g);
@@ -748,10 +772,12 @@ impl StateMachine {
         let result = self.emit_locked(
             &mut g,
             event_type,
-            Some(peer_pid),
-            Some(peer_uid),
-            Some(peer_gid),
-            Some(peer_comm),
+            AuditPeer {
+                pid: Some(peer_pid),
+                uid: Some(peer_uid),
+                gid: Some(peer_gid),
+                comm: Some(peer_comm),
+            },
             data,
         );
         if result.is_err() {
@@ -776,7 +802,7 @@ impl StateMachine {
             .as_ref()
             .map(|s| json!(s.id.clone()))
             .unwrap_or(Value::Null);
-        let elapsed = active_elapsed(&g);
+        let elapsed = active_elapsed(g);
         g.armed = false;
         g.last = Some(reason.into());
         if was {
@@ -785,10 +811,10 @@ impl StateMachine {
         let result = self.emit_locked(
             g,
             event,
-            None,
-            uid,
-            None,
-            None,
+            AuditPeer {
+                uid,
+                ..Default::default()
+            },
             object(&[
                 ("session_id", sid),
                 ("reason", json!(reason)),
@@ -809,10 +835,7 @@ impl StateMachine {
         &self,
         g: &mut Inner,
         event_type: &str,
-        peer_pid: Option<i32>,
-        peer_uid: Option<u32>,
-        peer_gid: Option<u32>,
-        peer_comm: Option<&str>,
+        peer: AuditPeer<'_>,
         data: serde_json::Map<String, Value>,
     ) -> Result<(), String> {
         if g.audit_failed {
@@ -820,7 +843,7 @@ impl StateMachine {
         }
         match self
             .audit
-            .event(event_type, peer_pid, peer_uid, peer_gid, peer_comm, data)
+            .event(event_type, peer.pid, peer.uid, peer.gid, peer.comm, data)
         {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -867,10 +890,10 @@ fn tag_exec_record(g: &Inner, event_type: &str, data: &mut serde_json::Map<Strin
                 .unwrap_or(Value::Null)
         });
     }
-    if let Some(Value::String(command)) = data.get_mut("command") {
-        if command.len() > MAX_AUDIT_COMMAND_BYTES {
-            *command = audit_command(command);
-        }
+    if let Some(Value::String(command)) = data.get_mut("command")
+        && command.len() > MAX_AUDIT_COMMAND_BYTES
+    {
+        *command = audit_command(command);
     }
 }
 /// Mirrors `spawn_permit`: would this admission still be allowed to
@@ -911,9 +934,7 @@ fn status_inner(g: &Inner) -> Value {
     // fields above are nulled when disarmed.
     let duration = timed.and_then(|s| s.duration);
     let forever = g.armed && s.is_some_and(|s| s.duration.is_none());
-    let rem = if !g.armed {
-        None
-    } else if forever {
+    let rem = if !g.armed || forever {
         None
     } else {
         s.and_then(|s| {

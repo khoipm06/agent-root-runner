@@ -413,7 +413,7 @@ fn native_executor_sanitizes_environment_and_validates_workdir() {
         2
     );
 
-    let command = format!("printf '%s|%s|%s' \"$PATH\" \"$HOME\" \"$ARR_TEST_VALUE\"; pwd");
+    let command = "printf '%s|%s|%s' \"$PATH\" \"$HOME\" \"$ARR_TEST_VALUE\"; pwd";
     let valid = call(
         &h.socket,
         "exec",

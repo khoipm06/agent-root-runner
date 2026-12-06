@@ -199,72 +199,72 @@ pub fn run_log_viewer(socket: &Path, limit: usize) -> Result<i32, String> {
             .draw(|f| draw_ui(f, &entries, &mut table_state, &status_msg))
             .map_err(|e| format!("Draw error: {e}"))?;
 
-        if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+        if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())?
+            && let Event::Key(key) = event::read().map_err(|e| e.to_string())?
+        {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !entries.is_empty() {
+                        let i = match table_state.selected() {
+                            Some(i) if i + 1 < entries.len() => i + 1,
+                            Some(i) => i,
+                            None => 0,
+                        };
+                        table_state.select(Some(i));
+                    }
                 }
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !entries.is_empty() {
-                            let i = match table_state.selected() {
-                                Some(i) if i + 1 < entries.len() => i + 1,
-                                Some(i) => i,
-                                None => 0,
-                            };
-                            table_state.select(Some(i));
-                        }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !entries.is_empty() {
+                        let i = match table_state.selected() {
+                            Some(i) if i > 0 => i - 1,
+                            _ => 0,
+                        };
+                        table_state.select(Some(i));
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if !entries.is_empty() {
-                            let i = match table_state.selected() {
-                                Some(i) if i > 0 => i - 1,
-                                _ => 0,
-                            };
-                            table_state.select(Some(i));
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        if !entries.is_empty() {
-                            let i = table_state.selected().unwrap_or(0);
-                            let next = (i + 10).min(entries.len() - 1);
-                            table_state.select(Some(next));
-                        }
-                    }
-                    KeyCode::PageUp => {
-                        if !entries.is_empty() {
-                            let i = table_state.selected().unwrap_or(0);
-                            table_state.select(Some(i.saturating_sub(10)));
-                        }
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => {
-                        if !entries.is_empty() {
-                            table_state.select(Some(0));
-                        }
-                    }
-                    KeyCode::End | KeyCode::Char('G') => {
-                        if !entries.is_empty() {
-                            table_state.select(Some(entries.len() - 1));
-                        }
-                    }
-                    KeyCode::Char('r') => match fetch_logs(socket, limit) {
-                        Ok(new_entries) => {
-                            entries = new_entries;
-                            status_msg = format!("Refreshed: {} entries", entries.len());
-                            if entries.is_empty() {
-                                table_state.select(None);
-                            } else {
-                                let cur = table_state.selected().unwrap_or(0);
-                                table_state.select(Some(cur.min(entries.len() - 1)));
-                            }
-                        }
-                        Err(e) => {
-                            status_msg = format!("Refresh failed: {e}");
-                        }
-                    },
-                    _ => {}
                 }
+                KeyCode::PageDown => {
+                    if !entries.is_empty() {
+                        let i = table_state.selected().unwrap_or(0);
+                        let next = (i + 10).min(entries.len() - 1);
+                        table_state.select(Some(next));
+                    }
+                }
+                KeyCode::PageUp => {
+                    if !entries.is_empty() {
+                        let i = table_state.selected().unwrap_or(0);
+                        table_state.select(Some(i.saturating_sub(10)));
+                    }
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    if !entries.is_empty() {
+                        table_state.select(Some(0));
+                    }
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    if !entries.is_empty() {
+                        table_state.select(Some(entries.len() - 1));
+                    }
+                }
+                KeyCode::Char('r') => match fetch_logs(socket, limit) {
+                    Ok(new_entries) => {
+                        entries = new_entries;
+                        status_msg = format!("Refreshed: {} entries", entries.len());
+                        if entries.is_empty() {
+                            table_state.select(None);
+                        } else {
+                            let cur = table_state.selected().unwrap_or(0);
+                            table_state.select(Some(cur.min(entries.len() - 1)));
+                        }
+                    }
+                    Err(e) => {
+                        status_msg = format!("Refresh failed: {e}");
+                    }
+                },
+                _ => {}
             }
         }
     }
