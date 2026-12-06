@@ -1,10 +1,7 @@
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
-use std::path::Path;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -96,11 +93,9 @@ enum McpAction {
     },
 }
 
-struct InFlightGuard(Arc<AtomicUsize>);
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
+struct McpJob {
+    id: Value,
+    params: Map<String, Value>,
 }
 
 fn write_mcp_response<W: Write>(writer: &Mutex<W>, response: &Value) -> Result<(), String> {
@@ -112,19 +107,40 @@ fn write_mcp_response<W: Write>(writer: &Mutex<W>, response: &Value) -> Result<(
     output.flush().map_err(|e| e.to_string())
 }
 
+fn resolve_mcp_pinned_socket(socket: Option<&Path>) -> Option<PathBuf> {
+    let explicit = socket.is_some()
+        || std::env::var("AGENT_ROOT_RUNNER_SOCKET").is_ok_and(|p| !p.is_empty())
+        || unsafe { libc::geteuid() } == 0;
+    explicit.then(|| resolve_socket(socket))
+}
+
 pub fn mcp(socket: Option<&Path>) -> Result<i32, String> {
-    let resolved_socket = Arc::new(resolve_socket(socket));
+    let pinned_socket = resolve_mcp_pinned_socket(socket);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let writer = Arc::new(Mutex::new(io::stdout()));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let (job_tx, job_rx) = mpsc::sync_channel::<McpJob>(MAX_CONCURRENT_MCP_CALLS);
+    let worker_out = Arc::clone(&writer);
+    // Serialize daemon tool forwarding on one dedicated worker so queued tool
+    // calls do not start their RPC read timeout while blocked behind an earlier
+    // command's daemon exec_lock, while stdio stays responsive for `ping`.
+    let worker = thread::Builder::new()
+        .name("arr-mcp-exec".into())
+        .spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let sock = pinned_socket
+                    .clone()
+                    .unwrap_or_else(|| resolve_socket(None));
+                let response = mcp_call(job.id, &job.params, &sock);
+                let _ = write_mcp_response(&worker_out, &response);
+            }
+        })
+        .map_err(|e| format!("Cannot spawn MCP tool worker: {e}"))?;
 
-    loop {
-        reap_finished_workers(&mut workers);
+    let read_result: Result<(), String> = loop {
         let line = match read_limited_line_with(&mut input, MAX_MCP_LINE) {
             Ok(Some(line)) => line,
-            Ok(None) => break,
+            Ok(None) => break Ok(()),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 let response = rpc_error(
                     Value::Null,
@@ -132,79 +148,53 @@ pub fn mcp(socket: Option<&Path>) -> Result<i32, String> {
                     format!("Invalid Request: Line length exceeded limit ({MAX_MCP_LINE} bytes)"),
                     None,
                 );
-                write_mcp_response(&writer, &response)?;
+                if let Err(err) = write_mcp_response(&writer, &response) {
+                    break Err(err);
+                }
                 continue;
             }
-            Err(e) => {
-                for handle in workers {
-                    let _ = handle.join();
-                }
-                return Err(e.to_string());
-            }
+            Err(e) => break Err(e.to_string()),
         };
         let text = String::from_utf8_lossy(&line);
         match classify_mcp_line(text.trim()) {
             McpAction::Ignore => {}
             McpAction::Immediate(response) => {
-                write_mcp_response(&writer, &response)?;
+                if let Err(err) = write_mcp_response(&writer, &response) {
+                    break Err(err);
+                }
             }
-            McpAction::ToolCall { id, params } => {
-                let prev = in_flight.fetch_add(1, Ordering::SeqCst);
-                if prev >= MAX_CONCURRENT_MCP_CALLS {
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
+            McpAction::ToolCall { id, params } => match job_tx.try_send(McpJob { id, params }) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(job)) => {
                     let busy = rpc_error(
-                        id,
+                        job.id,
                         -32000,
                         format!(
-                            "Too many concurrent MCP tool calls (limit {MAX_CONCURRENT_MCP_CALLS}); retry shortly"
+                            "Too many queued MCP tool calls (limit {MAX_CONCURRENT_MCP_CALLS}); retry shortly"
                         ),
                         Some(json!({"reason":"MCP_BUSY"})),
                     );
-                    write_mcp_response(&writer, &busy)?;
-                    continue;
-                }
-                let sock = Arc::clone(&resolved_socket);
-                let out = Arc::clone(&writer);
-                let in_flight_worker = Arc::clone(&in_flight);
-                let call_id = id.clone();
-                match thread::Builder::new()
-                    .name("arr-mcp-call".into())
-                    .spawn(move || {
-                        let _guard = InFlightGuard(in_flight_worker);
-                        let response = mcp_call(call_id, &params, &sock);
-                        let _ = write_mcp_response(&out, &response);
-                    }) {
-                    Ok(handle) => workers.push(handle),
-                    Err(err) => {
-                        in_flight.fetch_sub(1, Ordering::SeqCst);
-                        let resp = rpc_error(
-                            id,
-                            -32603,
-                            format!("Cannot spawn MCP tool worker: {err}"),
-                            None,
-                        );
-                        write_mcp_response(&writer, &resp)?;
+                    if let Err(err) = write_mcp_response(&writer, &busy) {
+                        break Err(err);
                     }
                 }
-            }
+                Err(mpsc::TrySendError::Disconnected(job)) => {
+                    let resp = rpc_error(
+                        job.id,
+                        -32603,
+                        "MCP tool worker terminated unexpectedly",
+                        None,
+                    );
+                    if let Err(err) = write_mcp_response(&writer, &resp) {
+                        break Err(err);
+                    }
+                }
+            },
         }
-    }
-    for handle in workers {
-        let _ = handle.join();
-    }
-    Ok(0)
-}
-
-fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
-    let mut i = 0;
-    while i < workers.len() {
-        if workers[i].is_finished() {
-            let handle = workers.swap_remove(i);
-            let _ = handle.join();
-        } else {
-            i += 1;
-        }
-    }
+    };
+    drop(job_tx);
+    let _ = worker.join();
+    read_result.map(|()| 0)
 }
 
 /// Handle one MCP stdio line, returning the JSON-RPC response to emit, or

@@ -423,7 +423,21 @@ fn invalid_env_is_rejected_before_admission_without_exec_start_or_quota_refund_n
 
 #[test]
 fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed() {
-    use std::sync::Barrier;
+    use std::sync::{Condvar, Mutex};
+
+    struct Gate {
+        entered: bool,
+        released: bool,
+    }
+    struct ReleaseOnDrop(Arc<(Mutex<Gate>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.released = true;
+            cv.notify_all();
+        }
+    }
 
     let root = std::env::temp_dir().join(format!(
         "arr-exec-policy-race-{}-{}",
@@ -434,19 +448,28 @@ fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed(
     let audit = root.join("audit.log");
     let (mut daemon, state) = exec_rpc_test_daemon(&audit);
 
-    // Deterministic synchronization: pause exec right after guardrail evaluation
-    // (before admission) while a second thread applies a verified policy update,
-    // ensuring exec retries under the new policy and consumes exactly 1 quota slot.
-    let eval_entered = Arc::new(Barrier::new(2));
-    let policy_applied = Arc::new(Barrier::new(2));
+    // Deterministic bounded synchronization: pause exec right after guardrail
+    // evaluation (before admission) while a second thread applies a verified
+    // policy update, ensuring exec retries under the new policy and consumes
+    // exactly 1 quota slot.
+    let gate = Arc::new((
+        Mutex::new(Gate {
+            entered: false,
+            released: false,
+        }),
+        Condvar::new(),
+    ));
+    let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
     let fired = Arc::new(AtomicBool::new(false));
-    let entered_hook = Arc::clone(&eval_entered);
-    let applied_hook = Arc::clone(&policy_applied);
+    let gate_hook = Arc::clone(&gate);
     let fired_hook = Arc::clone(&fired);
     daemon.after_eval_hook = Some(Arc::new(move || {
         if !fired_hook.swap(true, Ordering::SeqCst) {
-            entered_hook.wait();
-            applied_hook.wait();
+            let (lock, cv) = &*gate_hook;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.entered = true;
+            cv.notify_all();
+            let _ = cv.wait_timeout_while(g, Duration::from_secs(5), |s| !s.released);
         }
     }));
 
@@ -457,24 +480,36 @@ fn concurrent_exec_and_guardrail_toggles_never_leak_quota_or_misreport_disarmed(
     let exec_worker = std::thread::spawn(move || {
         let peer = test_peer();
         let mut p = Map::new();
-        // Blocked under default policy, allowed once Dangerous Mode is enabled.
-        p.insert("command".into(), json!("python3 -c 'print(1)'"));
+        // POSIX shell eval: blocked under default policy, exits 0 under Dangerous Mode.
+        p.insert("command".into(), json!("eval 'printf policy-ok'"));
         d_exec.exec_rpc(json!(1), p, &peer)
     });
 
-    eval_entered.wait();
+    {
+        let (lock, cv) = &*gate;
+        let g = lock.lock().unwrap();
+        let (g, _) = cv
+            .wait_timeout_while(g, Duration::from_secs(5), |s| !s.entered)
+            .unwrap();
+        assert!(g.entered, "exec worker did not reach guardrail evaluation");
+    }
     let danger = GuardrailPolicy {
         disable_all: true,
         disabled_categories: BTreeSet::new(),
     };
     state.set_guardrails(danger, true, 0, 1).unwrap();
-    policy_applied.wait();
+    drop(_release_guard);
 
     let resp = exec_worker.join().unwrap();
     assert!(
         resp.get("error").is_none(),
         "exec must retry under newly applied Dangerous Mode without misattributing old denial: {resp}"
     );
+    assert_eq!(
+        resp["result"]["exit_code"], 0,
+        "unexpected exec result: {resp}"
+    );
+    assert_eq!(resp["result"]["stdout"], "policy-ok");
     let status = state.status().unwrap();
     assert_eq!(status["is_armed"], true);
     assert_eq!(status["commands_executed"], 1);
@@ -541,5 +576,11 @@ fn non_root_prepare_socket_parent_rejects_writable_existing_dir_without_chmod() 
     assert!(prepare_socket_parent(&fresh, false).is_ok());
     let fresh_mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
     assert_eq!(fresh_mode, 0o700);
+
+    // Non-root daemon sockets must be bound owner-only (0600), never group-writable.
+    let sock = fresh.join("runner.sock");
+    let _listener = bind_socket_with_mode(&sock, false).unwrap();
+    let sock_mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600);
     fs::remove_dir_all(&root).unwrap();
 }

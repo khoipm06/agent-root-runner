@@ -60,7 +60,7 @@ pub struct Admission {
     pub remaining_seconds: Option<f64>,
     pub policy: GuardrailPolicy,
     pub(crate) deadline: Option<Instant>,
-    pub(super) session_id: String,
+    pub session_id: String,
     pub(super) generation: u64,
     pub(super) final_slot: bool,
 }

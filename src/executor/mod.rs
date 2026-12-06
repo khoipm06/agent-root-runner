@@ -464,14 +464,12 @@ impl Executor {
             }
         };
         let ms = (start.elapsed().as_secs_f64() * 1000. * 100.).round() / 100.;
-        // The direct child has been reaped: clear the published pgid
-        // immediately — before any of the potentially slow cleanup below —
-        // so a concurrent disarm/expiry can never signal a stale, possibly
-        // recycled PID.
+        // The direct child and its process tree were swept and reaped atomically
+        // inside `ActiveProcess::try_wait` / `wait`: clear the published pgid
+        // immediately so no stale PID remains published.
         let _ = self
             .pgid
             .compare_exchange(pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
-        kill_process_tree(pgid);
         // Tell the readers to stop, then take whatever they drained within
         // a bounded handoff window. On timeout the execution proceeds with
         // partial output flagged as truncated instead of wedging the

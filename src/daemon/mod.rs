@@ -694,8 +694,11 @@ impl Daemon {
             .filter(|x| *x > 0.)
             .map(|x| timeout.min(x))
             .unwrap_or(timeout);
-        let mut start_data =
-            object(&[("command", json!(command)), ("decision", json!("ADMITTED"))]);
+        let mut start_data = object(&[
+            ("session_id", json!(admission.session_id)),
+            ("command", json!(command)),
+            ("decision", json!("ADMITTED")),
+        ]);
         tag_policy_bypass(&admission.policy, &mut start_data);
         let start_emitted = match self
             .state
@@ -718,9 +721,14 @@ impl Daemon {
             Err(e) => {
                 if start_emitted
                     && matches!(e, executor::ExecError::AdmissionInvalid(_))
-                    && let Err(audit_error) = self
-                        .state
-                        .audit_exec_aborted(p.pid, p.uid, p.gid, &p.comm, &command)
+                    && let Err(audit_error) = self.state.audit_exec_aborted(
+                        &admission.session_id,
+                        p.pid,
+                        p.uid,
+                        p.gid,
+                        &p.comm,
+                        &command,
+                    )
                 {
                     return rpc_error(
                         id,

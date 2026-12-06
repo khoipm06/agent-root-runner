@@ -853,3 +853,34 @@ fn refund_quota_rearm_resets_guardrails_and_binding_rejects_stale_updates() {
     assert!(ok["generation"].as_u64().unwrap() > rev);
     let _ = fs::remove_file(p);
 }
+
+#[test]
+fn audit_exec_aborted_attributes_to_original_session_even_after_rearm() {
+    let (m, p) = machine();
+    let arm_a = m.arm(Some(30), None, false, 0, 1).unwrap();
+    let sid_a = arm_a["session_id"].as_str().unwrap().to_string();
+    let admitted = m.admit(10, 0, 0, "tester", "echo hi").unwrap();
+    assert_eq!(admitted.session_id, sid_a);
+
+    // Disarm A, refund its in_flight slot, and re-arm B before emitting abort for A.
+    m.disarm(0).unwrap();
+    assert!(m.spawn_permit(&admitted).is_err());
+    m.refund_quota().unwrap();
+    let arm_b = m.arm(Some(30), None, false, 0, 1).unwrap();
+    let sid_b = arm_b["session_id"].as_str().unwrap().to_string();
+    assert_ne!(sid_a, sid_b);
+
+    m.audit_exec_aborted(&admitted.session_id, 10, 0, 0, "tester", "echo hi")
+        .unwrap();
+    let raw = fs::read_to_string(&p).unwrap();
+    let aborted: Value = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["event_type"] == "EXEC_ABORTED")
+        .expect("expected EXEC_ABORTED record");
+    assert_eq!(
+        aborted["session_id"], sid_a,
+        "EXEC_ABORTED must retain session A rather than newly armed session B: {aborted}"
+    );
+    let _ = fs::remove_file(p);
+}

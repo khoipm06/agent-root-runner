@@ -172,26 +172,73 @@ impl ActiveProcess {
             reaped: Mutex::new(false),
         }
     }
-    pub fn try_wait(
+
+    /// Non-blocking check for whether the direct child has exited without
+    /// reaping it yet. While the child remains an unreaped zombie, its PID and
+    /// process group ID cannot be recycled, so `sweep_and_reap` and concurrent
+    /// `terminate` calls can sweep descendants safely before reaping.
+    fn child_ready_without_reap(&self) -> std::io::Result<bool> {
+        if self.pgid <= 0 {
+            return Ok(true);
+        }
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pgid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(true);
+        }
+        Err(err)
+    }
+
+    fn sweep_and_reap(
         &self,
         child: &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
         let mut reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        if !*reaped && self.pgid > 0 {
+            crate::executor::kill_process_tree(self.pgid);
+        }
         let status = child.try_wait()?;
         if status.is_some() {
             *reaped = true;
         }
         Ok(status)
     }
+
+    pub fn try_wait(
+        &self,
+        child: &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if !self.child_ready_without_reap()? {
+            return Ok(None);
+        }
+        self.sweep_and_reap(child)
+    }
+
     pub fn wait(
         &self,
         child: &mut std::process::Child,
     ) -> std::io::Result<std::process::ExitStatus> {
-        let mut reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
-        let status = child.wait()?;
-        *reaped = true;
-        Ok(status)
+        loop {
+            match self.try_wait(child) {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
+
     pub fn kill_group(&self) {
         let reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
         if !*reaped && self.pgid > 0 {
@@ -200,6 +247,7 @@ impl ActiveProcess {
             }
         }
     }
+
     pub fn terminate(&self) {
         let reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
         if !*reaped && self.pgid > 0 {
@@ -440,6 +488,7 @@ impl StateMachine {
 
     pub fn audit_exec_aborted(
         &self,
+        session_id: &str,
         peer_pid: i32,
         peer_uid: u32,
         peer_gid: u32,
@@ -447,6 +496,7 @@ impl StateMachine {
         command: &str,
     ) -> Result<(), String> {
         let data = object(&[
+            ("session_id", json!(session_id)),
             ("command", json!(command)),
             ("decision", json!("ABORTED")),
             ("reason", json!("ADMISSION_INVALIDATED_BEFORE_SPAWN")),
@@ -478,14 +528,15 @@ impl StateMachine {
         let mut effective_event = event_type;
         let mut emitted_start = event_type == "EXEC_START";
         if event_type == "EXEC_START"
-            && g.last_admit
-                .as_ref()
-                .is_some_and(|a| !admission_still_valid(&g, a))
+            && let Some(admit) = g.last_admit.as_ref()
+            && !admission_still_valid(&g, admit)
         {
             let command = data.get("command").cloned().unwrap_or(Value::Null);
+            let sid = admit.session_id.clone();
             effective_event = "EXEC_ABORTED";
             emitted_start = false;
             data = object(&[
+                ("session_id", json!(sid)),
                 ("command", command),
                 ("decision", json!("ABORTED")),
                 ("reason", json!("ADMISSION_INVALIDATED_BEFORE_SPAWN")),
