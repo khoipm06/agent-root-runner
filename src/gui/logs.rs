@@ -37,6 +37,8 @@ impl LogFilterMode {
 #[derive(Default)]
 pub struct LogsAsyncData {
     pub loading: bool,
+    pub loaded_once: bool,
+    pub requires_auth: bool,
     pub entries: Vec<AuditEntry>,
     pub error: Option<String>,
 }
@@ -154,15 +156,23 @@ impl ControlCenterApp {
     pub(crate) fn render_logs_tab(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
         if !self.logs.initialized {
             self.logs.initialized = true;
-            self.refresh_logs(ui.ctx().clone());
+            self.probe_logs_unprivileged(ui.ctx().clone());
         }
 
-        let (loading, entries, err) = self
+        let is_busy = self.is_privileged_busy();
+        let (loading, requires_auth, entries, err) = self
             .logs
             .data
             .lock()
-            .map(|d| (d.loading, d.entries.clone(), d.error.clone()))
-            .unwrap_or((false, Vec::new(), None));
+            .map(|d| {
+                (
+                    d.loading,
+                    d.requires_auth,
+                    d.entries.clone(),
+                    d.error.clone(),
+                )
+            })
+            .unwrap_or((false, false, Vec::new(), None));
 
         section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -175,11 +185,19 @@ impl ControlCenterApp {
                         .range(20..=2000)
                         .speed(10.0),
                 );
-                if secondary_button(ui, "Refresh", !loading) {
+                let load_label = if requires_auth && entries.is_empty() {
+                    "Authenticate & Load"
+                } else {
+                    "Refresh"
+                };
+                if secondary_button(ui, load_label, snap.online && !loading && !is_busy) {
                     self.refresh_logs(ui.ctx().clone());
                 }
                 if loading {
                     ui.spinner();
+                    if secondary_button(ui, "Cancel", true) {
+                        self.auth.cancel();
+                    }
                 }
 
                 if let Some(active_sid) = &snap.session_id {
@@ -420,7 +438,7 @@ impl ControlCenterApp {
         });
     }
 
-    pub(crate) fn refresh_logs(&mut self, ctx: egui::Context) {
+    pub(crate) fn probe_logs_unprivileged(&mut self, ctx: egui::Context) {
         let data = Arc::clone(&self.logs.data);
         if let Ok(mut guard) = data.lock() {
             if guard.loading {
@@ -430,6 +448,69 @@ impl ControlCenterApp {
             guard.error = None;
         }
         let socket = self.socket.clone();
+        let limit = self.logs.limit;
+        std::thread::spawn(move || {
+            let mut params = Map::new();
+            params.insert("limit".into(), json!(limit));
+            let res = crate::rpc::rpc(&socket, "logs", params, Duration::from_secs(5));
+            if let Ok(mut guard) = data.lock() {
+                guard.loading = false;
+                match res {
+                    Ok(resp) if resp.get("error").is_none() => {
+                        let lines: Vec<String> = resp["result"]["lines"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        guard.entries = parse_entries(lines);
+                        guard.loaded_once = true;
+                        guard.requires_auth = false;
+                    }
+                    Ok(resp) if resp["error"]["code"].as_i64() == Some(-32003) => {
+                        // Do not auto-spawn pkexec on tab switch; wait for explicit user click.
+                        guard.requires_auth = true;
+                    }
+                    Ok(resp) => {
+                        guard.error = Some(
+                            resp["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Failed to query logs")
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        guard.error = Some(format!("Cannot reach daemon for logs: {e}"));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn refresh_logs(&mut self, ctx: egui::Context) {
+        let data = Arc::clone(&self.logs.data);
+        let fb = Arc::clone(&self.feedback);
+        if let Ok(guard) = data.lock()
+            && guard.loading
+        {
+            return;
+        }
+        if let Ok(mut guard) = fb.lock()
+            && !guard.try_begin_privileged("Loading audit logs (administrator authorization)...")
+        {
+            return;
+        }
+        if let Ok(mut guard) = data.lock() {
+            guard.loading = true;
+            guard.error = None;
+        }
+        ctx.request_repaint();
+
+        let socket = self.socket.clone();
+        let auth = self.auth.clone();
         let limit = self.logs.limit;
 
         std::thread::spawn(move || {
@@ -449,6 +530,7 @@ impl ControlCenterApp {
                         Ok(vec)
                     }
                     Ok(resp) if resp["error"]["code"].as_i64() == Some(-32003) => run_root_cli(
+                        &auth,
                         &socket,
                         &[
                             "log".into(),
@@ -471,16 +553,25 @@ impl ControlCenterApp {
                     Err(e) => Err(format!("Cannot reach daemon for logs: {e}")),
                 };
 
+            let status_notice = match &lines_res {
+                Ok(lines) => Some((format!("Loaded {} audit records.", lines.len()), false)),
+                Err(e) => Some((e.clone(), true)),
+            };
             if let Ok(mut guard) = data.lock() {
                 guard.loading = false;
                 match lines_res {
                     Ok(lines) => {
                         guard.entries = parse_entries(lines);
+                        guard.loaded_once = true;
+                        guard.requires_auth = false;
                     }
                     Err(e) => {
                         guard.error = Some(e);
                     }
                 }
+            }
+            if let Ok(mut guard) = fb.lock() {
+                guard.finish_privileged(status_notice);
             }
             ctx.request_repaint();
         });

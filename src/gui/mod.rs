@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use logs::LogsTabState;
 use runtime::{
-    GuiInstanceLock, build_rpc_arm_params, gui_lock_and_focus_paths, poll_daemon_loop,
-    run_root_cli, try_acquire_gui_lock_at,
+    GuiInstanceLock, PrivilegedAuthHandle, build_rpc_arm_params, gui_lock_and_focus_paths,
+    poll_daemon_loop, run_root_cli, try_acquire_gui_lock_at,
 };
 use system::SystemTabState;
 use theme::{
@@ -120,8 +120,30 @@ pub(crate) enum PendingRiskyAction {
 #[derive(Default)]
 pub(crate) struct WorkerFeedback {
     pub(crate) busy: bool,
+    pub(crate) busy_label: Option<String>,
     pub(crate) status_msg: Option<(String, bool)>,
     pub(crate) focus_requested: Option<Option<ActiveTab>>,
+    pub(crate) clear_guardrail_dirty: bool,
+}
+
+impl WorkerFeedback {
+    pub(crate) fn try_begin_privileged(&mut self, label: impl Into<String>) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.busy_label = Some(label.into());
+        self.status_msg = None;
+        true
+    }
+
+    pub(crate) fn finish_privileged(&mut self, msg: Option<(String, bool)>) {
+        self.busy = false;
+        self.busy_label = None;
+        if let Some(m) = msg {
+            self.status_msg = Some(m);
+        }
+    }
 }
 
 pub(crate) struct ControlCenterApp {
@@ -129,6 +151,7 @@ pub(crate) struct ControlCenterApp {
     pub(crate) socket: PathBuf,
     pub(crate) snapshot: Arc<Mutex<DaemonSnapshot>>,
     pub(crate) feedback: Arc<Mutex<WorkerFeedback>>,
+    pub(crate) auth: PrivilegedAuthHandle,
     stop_flag: Arc<AtomicBool>,
     _instance_lock: GuiInstanceLock,
 
@@ -158,6 +181,9 @@ pub(crate) struct ControlCenterApp {
 impl Drop for ControlCenterApp {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        // Release any pending Polkit authorization helper so closing the window
+        // never leaves the desktop authentication agent blocked.
+        self.auth.cancel();
     }
 }
 
@@ -220,6 +246,7 @@ pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, Str
                 socket: sock_for_app,
                 snapshot: snap_clone,
                 feedback: fb_clone,
+                auth: PrivilegedAuthHandle::default(),
                 stop_flag: stop_clone,
                 _instance_lock: instance_lock,
                 active_tab: start_tab.unwrap_or(ActiveTab::Session),
@@ -249,13 +276,17 @@ pub fn run_gui(socket: &Path, initial_tab: Option<GuiTabArg>) -> Result<i32, Str
 
 impl eframe::App for ControlCenterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Ok(mut fb) = self.feedback.lock()
-            && let Some(maybe_tab) = fb.focus_requested.take()
-        {
-            if let Some(tab) = maybe_tab {
-                self.active_tab = tab;
+        if let Ok(mut fb) = self.feedback.lock() {
+            if let Some(maybe_tab) = fb.focus_requested.take() {
+                if let Some(tab) = maybe_tab {
+                    self.active_tab = tab;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if fb.clear_guardrail_dirty {
+                fb.clear_guardrail_dirty = false;
+                self.guardrail_edits_dirty = false;
+            }
         }
 
         let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
@@ -340,6 +371,7 @@ impl ControlCenterApp {
             self.render_status_indicator(ui, snap);
 
             if snap.armed {
+                let is_busy = self.is_privileged_busy();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_sized([122.0, 28.0], danger_button("Disarm (Ctrl+D)"))
@@ -350,10 +382,7 @@ impl ControlCenterApp {
 
                     if snap.danger_mode || snap.partial_bypass {
                         ui.add_space(4.0);
-                        if secondary_button(ui, "Restore Guardrails", true) {
-                            self.staged_danger_mode = false;
-                            self.staged_disabled.clear();
-                            self.guardrail_edits_dirty = false;
+                        if secondary_button(ui, "Restore Guardrails", !is_busy) {
                             self.reset_guardrails_now();
                         }
                     }
@@ -500,21 +529,32 @@ impl ControlCenterApp {
         }
     }
 
+    pub(crate) fn is_privileged_busy(&self) -> bool {
+        self.feedback.lock().map(|fb| fb.busy).unwrap_or(false)
+    }
+
     fn render_footer(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
         ui.horizontal(|ui| {
-            let (busy, msg) = self
+            let (busy, busy_label, msg) = self
                 .feedback
                 .lock()
-                .map(|fb| (fb.busy, fb.status_msg.clone()))
-                .unwrap_or((false, None));
+                .map(|fb| (fb.busy, fb.busy_label.clone(), fb.status_msg.clone()))
+                .unwrap_or((false, None, None));
 
             if busy {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Applying privileged operation...")
-                        .size(TYPE_META)
-                        .color(INK_SECONDARY),
+                    RichText::new(
+                        busy_label
+                            .as_deref()
+                            .unwrap_or("Waiting for administrator authorization..."),
+                    )
+                    .size(TYPE_META)
+                    .color(INK_SECONDARY),
                 );
+                if secondary_button(ui, "Cancel", true) {
+                    self.auth.cancel();
+                }
             } else if let Some((text, is_err)) = msg {
                 let col = if is_err { STATUS_DANGER } else { INK_PRIMARY };
                 ui.label(RichText::new(text).size(TYPE_META).color(col));
@@ -524,9 +564,11 @@ impl ControlCenterApp {
                     fb.status_msg = None;
                 }
             } else {
+                let exe_display = crate::installer::resolve_executable_path();
                 ui.label(
                     RichText::new(format!(
-                        "/usr/local/bin/agent-root-runner   ·   Daemon uptime {}s",
+                        "{}   ·   Daemon uptime {}s",
+                        exe_display.display(),
                         snap.uptime_sec_display
                     ))
                     .size(TYPE_META)
@@ -586,10 +628,12 @@ impl ControlCenterApp {
         p.insert("disable_all".into(), json!(false));
         p.insert("disabled_categories".into(), json!(Vec::<String>::new()));
         p.insert("acknowledge_risk".into(), json!(false));
-        self.run_management_action(
+        self.run_management_action_inner(
             Some(("guardrails", p)),
             vec!["guardrails".into(), "reset".into()],
+            "Restoring full guardrail protection...",
             "All guardrails restored.",
+            true,
         );
     }
 
@@ -601,7 +645,6 @@ impl ControlCenterApp {
                 disabled: self.staged_disabled.clone(),
             });
         } else {
-            self.guardrail_edits_dirty = false;
             self.reset_guardrails_now();
         }
     }
@@ -624,17 +667,18 @@ impl ControlCenterApp {
                     cmd.push(joined.join(","));
                 }
                 cmd.push("--accept-risk".into());
-                self.run_management_action(
+                self.run_management_action_inner(
                     Some(("arm", rpc_params)),
                     cmd,
+                    "Authorizing armed session...",
                     "Session armed with configured guardrail policy.",
+                    true,
                 );
             }
             PendingRiskyAction::UpdateGuardrails {
                 danger_mode,
                 disabled,
             } => {
-                self.guardrail_edits_dirty = false;
                 let list: Vec<String> = disabled.iter().cloned().collect();
                 let mut rpc_params = Map::new();
                 rpc_params.insert("disable_all".into(), json!(danger_mode));
@@ -650,10 +694,12 @@ impl ControlCenterApp {
                     cmd.push(joined.join(","));
                 }
                 cmd.push("--accept-risk".into());
-                self.run_management_action(
+                self.run_management_action_inner(
                     Some(("guardrails", rpc_params)),
                     cmd,
+                    "Applying guardrail policy...",
                     "Updated active session guardrail policy.",
+                    true,
                 );
             }
         }
@@ -672,8 +718,15 @@ impl ControlCenterApp {
                         guard.status_msg = Some(("Session disarmed.".into(), false));
                         if let Ok(mut s) = ctx_snap.lock() {
                             s.armed = false;
+                            s.forever = false;
+                            s.session_id = None;
+                            s.remaining_sec_display = None;
+                            s.duration_seconds = None;
+                            s.quota_limit = None;
+                            s.quota_remaining = None;
                             s.danger_mode = false;
                             s.partial_bypass = false;
+                            s.disabled_categories.clear();
                         }
                     }
                     Ok(resp) => {
@@ -697,40 +750,60 @@ impl ControlCenterApp {
         cli_subcmd_args: Vec<String>,
         success_msg: &str,
     ) {
+        self.run_management_action_inner(
+            direct_rpc,
+            cli_subcmd_args,
+            "Waiting for administrator authorization...",
+            success_msg,
+            false,
+        );
+    }
+
+    fn run_management_action_inner(
+        &self,
+        direct_rpc: Option<(&'static str, Map<String, Value>)>,
+        cli_subcmd_args: Vec<String>,
+        busy_label: &str,
+        success_msg: &str,
+        clear_guardrail_dirty_on_ok: bool,
+    ) {
         let fb = Arc::clone(&self.feedback);
-        if let Ok(mut guard) = fb.lock() {
-            if guard.busy {
-                return;
-            }
-            guard.busy = true;
-            guard.status_msg = None;
+        if let Ok(mut guard) = fb.lock()
+            && !guard.try_begin_privileged(busy_label)
+        {
+            return;
         }
         self.egui_ctx.request_repaint();
         let ctx = self.egui_ctx.clone();
         let socket = self.socket.clone();
+        let auth = self.auth.clone();
         let ok_text = success_msg.to_string();
         std::thread::spawn(move || {
             let outcome = if let Some((method, params)) = direct_rpc {
                 match crate::rpc::rpc(&socket, method, params, Duration::from_secs(10)) {
                     Ok(resp) if resp.get("error").is_none() => Ok(String::new()),
                     Ok(resp) if resp["error"]["code"].as_i64() == Some(-32003) => {
-                        run_root_cli(&socket, &cli_subcmd_args)
+                        run_root_cli(&auth, &socket, &cli_subcmd_args)
                     }
                     Ok(resp) => Err(resp["error"]["message"]
                         .as_str()
                         .unwrap_or("Daemon RPC error")
                         .to_string()),
-                    Err(_) => run_root_cli(&socket, &cli_subcmd_args),
+                    Err(_) => run_root_cli(&auth, &socket, &cli_subcmd_args),
                 }
             } else {
-                run_root_cli(&socket, &cli_subcmd_args)
+                run_root_cli(&auth, &socket, &cli_subcmd_args)
             };
 
             if let Ok(mut guard) = fb.lock() {
-                guard.busy = false;
                 match outcome {
-                    Ok(_) => guard.status_msg = Some((ok_text, false)),
-                    Err(e) => guard.status_msg = Some((e, true)),
+                    Ok(_) => {
+                        if clear_guardrail_dirty_on_ok {
+                            guard.clear_guardrail_dirty = true;
+                        }
+                        guard.finish_privileged(Some((ok_text, false)));
+                    }
+                    Err(e) => guard.finish_privileged(Some((e, true))),
                 }
             }
             ctx.request_repaint();
@@ -858,5 +931,29 @@ mod tests {
             ),
             "No Polkit authentication agent is active in this desktop session."
         );
+        assert!(
+            runtime::format_privileged_cmd_error(
+                Some(127),
+                "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n",
+                "",
+                "fallback",
+            )
+            .contains("Authorization rejected by Polkit")
+        );
+    }
+
+    #[test]
+    fn privileged_auth_handle_cancels_running_child_promptly() {
+        let auth = PrivilegedAuthHandle::default();
+        let canceller = auth.clone();
+        let worker = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 30"]);
+            auth.run_command(cmd, Duration::from_secs(10), "sleep failed")
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        canceller.cancel();
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(err, "Authorization cancelled.");
     }
 }

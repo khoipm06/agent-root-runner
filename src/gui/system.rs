@@ -1,14 +1,16 @@
 use eframe::egui::{
     self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
 };
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::agents::{AgentsHubState, render_agents_hub_card};
-use super::runtime::{build_pkexec_command, format_privileged_cmd_error};
+use super::runtime::{AUTH_TIMEOUT, build_systemctl_command, run_root_cli};
 use super::theme::{
     BORDER_STRONG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_OK, STATUS_WARN, SURFACE_PANEL,
     TYPE_HEADING, TYPE_META, danger_button, primary_button, secondary_button, section_frame,
@@ -46,6 +48,7 @@ pub struct SystemTabState {
     pub initialized: bool,
     pub last_daemon_marker: Option<(bool, Option<u64>)>,
     pub diag: Arc<Mutex<SystemDiagnostics>>,
+    pub tray_busy: Arc<AtomicBool>,
     pub agents: AgentsHubState,
     pub show_uninstall_modal: bool,
     pub purge_logs_on_uninstall: bool,
@@ -66,7 +69,22 @@ pub fn is_user_autostart_enabled(home: &Path) -> bool {
 }
 
 pub fn set_user_autostart_enabled(home: &Path, enabled: bool) -> Result<(), String> {
+    set_user_autostart_enabled_with_system(home, enabled, Path::new(AUTOSTART_PATH).exists())
+}
+
+pub(crate) fn set_user_autostart_enabled_with_system(
+    home: &Path,
+    enabled: bool,
+    system_autostart_exists: bool,
+) -> Result<(), String> {
     let entry = user_autostart_entry_path(home);
+    if enabled && system_autostart_exists {
+        if entry.exists() {
+            fs::remove_file(&entry)
+                .map_err(|e| format!("Failed to remove override {}: {e}", entry.display()))?;
+        }
+        return Ok(());
+    }
     if let Some(parent) = entry.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create autostart dir: {e}"))?;
     }
@@ -227,17 +245,12 @@ impl ControlCenterApp {
                     if secondary_button(ui, "Remove shadow binary", true) {
                         let res = fs::remove_file(shadow);
                         if let Ok(mut fb) = self.feedback.lock() {
-                            *fb = super::WorkerFeedback {
-                                busy: false,
-                                status_msg: Some(match res {
-                                    Ok(()) => (format!("Removed {}", shadow.display()), false),
-                                    Err(e) => (
-                                        format!("Could not remove {}: {e}", shadow.display()),
-                                        true,
-                                    ),
-                                }),
-                                focus_requested: None,
-                            };
+                            fb.status_msg = Some(match res {
+                                Ok(()) => (format!("Removed {}", shadow.display()), false),
+                                Err(e) => {
+                                    (format!("Could not remove {}: {e}", shadow.display()), true)
+                                }
+                            });
                         }
                         self.refresh_system_diagnostics(ui.ctx().clone());
                     }
@@ -363,6 +376,11 @@ impl ControlCenterApp {
     }
 
     fn render_service_and_tray_section(&mut self, ui: &mut egui::Ui, diag: &SystemDiagnostics) {
+        let is_busy = self.is_privileged_busy();
+        let tray_busy = self.system.tray_busy.load(Ordering::Relaxed);
+        let is_active = diag.service_active == "active";
+        let is_enabled = diag.service_enabled == "enabled";
+
         section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_heading(ui, "Daemon & System Tray", None);
@@ -374,15 +392,26 @@ impl ControlCenterApp {
                         .size(TYPE_META)
                         .color(INK_SECONDARY),
                 );
-                for (label, verb) in [
-                    ("Start", "start"),
-                    ("Restart", "restart"),
-                    ("Stop", "stop"),
-                    ("Enable at boot", "enable"),
-                ] {
-                    if secondary_button(ui, label, true) {
-                        self.run_systemctl_verb(verb, ui.ctx().clone());
-                    }
+                if secondary_button(
+                    ui,
+                    "Start",
+                    !is_busy && diag.service_unit_exists && !is_active,
+                ) {
+                    self.run_systemctl_verb("start", ui.ctx().clone());
+                }
+                if secondary_button(ui, "Restart", !is_busy && diag.service_unit_exists) {
+                    self.run_systemctl_verb("restart", ui.ctx().clone());
+                }
+                if secondary_button(ui, "Stop", !is_busy && is_active) {
+                    self.run_systemctl_verb("stop", ui.ctx().clone());
+                }
+                let (boot_label, boot_verb) = if is_enabled {
+                    ("Disable at boot", "disable")
+                } else {
+                    ("Enable at boot", "enable")
+                };
+                if secondary_button(ui, boot_label, !is_busy && diag.service_unit_exists) {
+                    self.run_systemctl_verb(boot_verb, ui.ctx().clone());
                 }
             });
 
@@ -397,12 +426,12 @@ impl ControlCenterApp {
                         None => "Tray running".into(),
                     };
                     status_dot_label(ui, STATUS_OK, &txt, INK_PRIMARY);
-                    if secondary_button(ui, "Stop Tray", true) {
+                    if secondary_button(ui, "Stop Tray", !tray_busy) {
                         self.set_tray_running_async(false, ui.ctx().clone());
                     }
                 } else {
                     status_dot_label(ui, INK_MUTED, "Tray stopped", INK_SECONDARY);
-                    if secondary_button(ui, "Start Tray", true) {
+                    if secondary_button(ui, "Start Tray", !tray_busy) {
                         self.set_tray_running_async(true, ui.ctx().clone());
                     }
                 }
@@ -427,6 +456,7 @@ impl ControlCenterApp {
     }
 
     fn render_installation_section(&mut self, ui: &mut egui::Ui) {
+        let is_busy = self.is_privileged_busy();
         section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_heading(
@@ -438,21 +468,24 @@ impl ControlCenterApp {
             );
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(primary_button("Install / Repair System")).clicked() {
+                if ui
+                    .add_enabled(!is_busy, primary_button("Install / Repair System"))
+                    .clicked()
+                {
                     self.run_install_command(
                         vec!["install".into()],
                         "System installation/repair completed.",
                         ui.ctx().clone(),
                     );
                 }
-                if secondary_button(ui, "Install Shell Completions", true) {
+                if secondary_button(ui, "Install Shell Completions", !is_busy) {
                     self.run_install_command(
                         vec!["install".into(), "--completions".into()],
                         "Installed system files and shell completions.",
                         ui.ctx().clone(),
                     );
                 }
-                if secondary_button(ui, "Uninstall...", true) {
+                if secondary_button(ui, "Uninstall...", !is_busy) {
                     self.system.purge_logs_on_uninstall = false;
                     self.system.show_uninstall_modal = true;
                 }
@@ -534,6 +567,10 @@ impl ControlCenterApp {
     }
 
     fn set_tray_running_async(&self, start: bool, ctx: egui::Context) {
+        if self.system.tray_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tray_busy = Arc::clone(&self.system.tray_busy);
         let diag_arc = Arc::clone(&self.system.diag);
         let fb = Arc::clone(&self.feedback);
         let sock = self.socket.clone();
@@ -542,7 +579,7 @@ impl ControlCenterApp {
             let outcome = if start {
                 let exe = resolve_executable_path();
                 tray::ensure_tray_running_with_exe(&exe);
-                for _ in 0..24 {
+                for _ in 0..40 {
                     if tray::is_tray_running_for_uid(uid) {
                         break;
                     }
@@ -569,62 +606,39 @@ impl ControlCenterApp {
                     Err(err) => (err, true),
                 });
             }
+            tray_busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
 
     fn run_systemctl_verb(&self, verb: &'static str, ctx: egui::Context) {
         let fb = Arc::clone(&self.feedback);
-        if let Ok(mut guard) = fb.lock() {
-            if guard.busy {
-                return;
-            }
-            guard.busy = true;
-            guard.status_msg = None;
+        if let Ok(mut guard) = fb.lock()
+            && !guard.try_begin_privileged(format!("Running systemctl {verb}..."))
+        {
+            return;
         }
         ctx.request_repaint();
         let diag_arc = Arc::clone(&self.system.diag);
         let sock = self.socket.clone();
+        let auth = self.auth.clone();
 
         std::thread::spawn(move || {
             let sctl = systemctl_bin();
-            let mut cmd = if unsafe { libc::geteuid() } == 0 {
-                Command::new(sctl)
-            } else {
-                build_pkexec_command(OsStr::new(sctl))
-            };
-            cmd.arg(verb).arg("agent-root-runner.service");
-            let res = cmd.output();
+            let cmd = build_systemctl_command(sctl, verb);
+            let outcome = auth.run_command(cmd, AUTH_TIMEOUT, &format!("systemctl {verb} failed"));
 
             let next_diag = collect_system_diagnostics(&sock);
             if let Ok(mut d) = diag_arc.lock() {
                 *d = next_diag;
             }
             if let Ok(mut guard) = fb.lock() {
-                guard.busy = false;
-                match res {
-                    Ok(out) if out.status.success() => {
-                        guard.status_msg = Some((
-                            format!("systemctl {verb} agent-root-runner.service succeeded."),
-                            false,
-                        ));
-                    }
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        guard.status_msg = Some((
-                            format_privileged_cmd_error(
-                                out.status.code(),
-                                &stderr,
-                                &stdout,
-                                &format!("systemctl {verb} failed"),
-                            ),
-                            true,
-                        ));
-                    }
-                    Err(e) => {
-                        guard.status_msg = Some((format!("Failed to invoke systemctl: {e}"), true));
-                    }
+                match outcome {
+                    Ok(_) => guard.finish_privileged(Some((
+                        format!("systemctl {verb} agent-root-runner.service succeeded."),
+                        false,
+                    ))),
+                    Err(e) => guard.finish_privileged(Some((e, true))),
                 }
             }
             ctx.request_repaint();
@@ -633,29 +647,27 @@ impl ControlCenterApp {
 
     fn run_install_command(&self, args: Vec<String>, ok_msg: &str, ctx: egui::Context) {
         let fb = Arc::clone(&self.feedback);
-        if let Ok(mut guard) = fb.lock() {
-            if guard.busy {
-                return;
-            }
-            guard.busy = true;
-            guard.status_msg = None;
+        if let Ok(mut guard) = fb.lock()
+            && !guard.try_begin_privileged("Running privileged system operation...")
+        {
+            return;
         }
         ctx.request_repaint();
         let sock = self.socket.clone();
         let diag_arc = Arc::clone(&self.system.diag);
+        let auth = self.auth.clone();
         let success_text = ok_msg.to_string();
 
         std::thread::spawn(move || {
-            let outcome = super::runtime::run_root_cli(&sock, &args);
+            let outcome = run_root_cli(&auth, &sock, &args);
             let next_diag = collect_system_diagnostics(&sock);
             if let Ok(mut d) = diag_arc.lock() {
                 *d = next_diag;
             }
             if let Ok(mut guard) = fb.lock() {
-                guard.busy = false;
                 match outcome {
-                    Ok(_) => guard.status_msg = Some((success_text, false)),
-                    Err(e) => guard.status_msg = Some((e, true)),
+                    Ok(_) => guard.finish_privileged(Some((success_text, false))),
+                    Err(e) => guard.finish_privileged(Some((e, true))),
                 }
             }
             ctx.request_repaint();
@@ -672,15 +684,19 @@ mod tests {
         let home = std::env::temp_dir().join(format!("arr-autostart-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
 
-        set_user_autostart_enabled(&home, false).unwrap();
+        set_user_autostart_enabled_with_system(&home, false, false).unwrap();
         assert!(!is_user_autostart_enabled(&home));
         let disabled_txt = std::fs::read_to_string(user_autostart_entry_path(&home)).unwrap();
         assert!(disabled_txt.contains("Hidden=true"));
 
-        set_user_autostart_enabled(&home, true).unwrap();
+        set_user_autostart_enabled_with_system(&home, true, false).unwrap();
         assert!(is_user_autostart_enabled(&home));
         let enabled_txt = std::fs::read_to_string(user_autostart_entry_path(&home)).unwrap();
         assert!(!enabled_txt.contains("Hidden=true"));
+
+        // When system autostart exists, enabling removes the per-user shadowing copy cleanly.
+        set_user_autostart_enabled_with_system(&home, true, true).unwrap();
+        assert!(!user_autostart_entry_path(&home).exists());
 
         let _ = std::fs::remove_dir_all(&home);
     }

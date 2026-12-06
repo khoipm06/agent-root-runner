@@ -1,10 +1,12 @@
 use eframe::egui::{self, Align, Layout, RichText};
 use serde_json::Value;
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::theme::{
     INK_MUTED, INK_PRIMARY, INK_SECONDARY, STATUS_DANGER, STATUS_OK, TYPE_META, primary_button,
@@ -45,12 +47,6 @@ pub const KNOWN_AGENTS: &[AgentSpec] = &[
         scope_flags: &["--global"],
         uses_double_dash: true,
     },
-    AgentSpec {
-        id: "pi",
-        display_name: "Pi CLI",
-        scope_flags: &[],
-        uses_double_dash: true,
-    },
 ];
 
 #[derive(Clone, Debug)]
@@ -69,6 +65,17 @@ pub struct AgentsHubState {
     pub busy: Arc<Mutex<bool>>,
 }
 
+const USER_TOOL_SUBDIRS: &[&str] = &[
+    ".local/bin",
+    ".local/share/mise/shims",
+    ".opencode/bin",
+    ".bun/bin",
+    ".cargo/bin",
+    ".volta/bin",
+    ".asdf/shims",
+    ".fnm/aliases/default/bin",
+];
+
 pub fn candidate_search_dirs(home: Option<&Path>, path_env: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(raw_path) = path_env {
@@ -79,7 +86,7 @@ pub fn candidate_search_dirs(home: Option<&Path>, path_env: Option<&str>) -> Vec
         }
     }
     if let Some(h) = home {
-        for rel in [".local/bin", ".opencode/bin", ".bun/bin", ".cargo/bin"] {
+        for rel in USER_TOOL_SUBDIRS {
             let p = h.join(rel);
             if !dirs.contains(&p) {
                 dirs.push(p);
@@ -87,6 +94,41 @@ pub fn candidate_search_dirs(home: Option<&Path>, path_env: Option<&str>) -> Vec
         }
     }
     dirs
+}
+
+pub fn build_augmented_tool_path(
+    home: Option<&Path>,
+    path_env: Option<&str>,
+    bin_path: Option<&Path>,
+) -> OsString {
+    let mut dirs = Vec::new();
+    if let Some(parent) = bin_path.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    for dir in candidate_search_dirs(home, path_env) {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if let Some(h) = home {
+        let nvm_versions = h.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(nvm_versions) {
+            let mut node_bins: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            node_bins.sort();
+            if let Some(latest) = node_bins.pop()
+                && !dirs.contains(&latest)
+            {
+                dirs.push(latest);
+            }
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/local/bin:/usr/bin:/bin"))
 }
 
 pub fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -274,7 +316,7 @@ pub fn render_agents_hub_card(ui: &mut egui::Ui, state: &mut AgentsHubState, soc
 
         ui.label(
             RichText::new(format!(
-                "Scans PATH and ~/.local/bin, ~/.opencode/bin, ~/.bun/bin, ~/.cargo/bin for installed CLIs and registers '{BIN_PATH} mcp'."
+                "Scans PATH and user tool directories (~/.local/bin, mise, bun, cargo, opencode) and registers '{BIN_PATH} mcp'."
             ))
             .size(TYPE_META)
             .color(INK_SECONDARY),
@@ -352,31 +394,88 @@ fn spawn_agent_register(
         *b = true;
     }
     std::thread::spawn(move || {
-        let res = Command::new(&bin).args(&args).output();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let path_env = std::env::var("PATH").ok();
+        let augmented_path =
+            build_augmented_tool_path(home.as_deref(), path_env.as_deref(), Some(&bin));
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .env("PATH", augmented_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let outcome: Result<String, String> = match cmd.spawn() {
+            Ok(mut child) => {
+                let out_h = child.stdout.take().map(|mut p| {
+                    std::thread::spawn(move || {
+                        let mut b = Vec::new();
+                        let _ = p.read_to_end(&mut b);
+                        b
+                    })
+                });
+                let err_h = child.stderr.take().map(|mut p| {
+                    std::thread::spawn(move || {
+                        let mut b = Vec::new();
+                        let _ = p.read_to_end(&mut b);
+                        b
+                    })
+                });
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut timed_out = false;
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(st),
+                        Ok(None) if Instant::now() >= deadline => {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(format!("{display_name} registration timed out after 15s."));
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(e) => {
+                            break Err(format!("Failed waiting for {}: {e}", bin.display()));
+                        }
+                    }
+                };
+                let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                if timed_out {
+                    Err(format!("{display_name} registration timed out after 15s."))
+                } else {
+                    match status {
+                        Ok(st) if st.success() => Ok(format!(
+                            "Registered agent-root-runner MCP with {display_name}."
+                        )),
+                        Ok(_) => {
+                            let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
+                            let out_txt = String::from_utf8_lossy(&stdout).trim().to_string();
+                            let detail = if !err_txt.is_empty() {
+                                err_txt
+                            } else {
+                                out_txt
+                            };
+                            let single = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+                            Err(format!(
+                                "{display_name} registration returned non-zero: {single}"
+                            ))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            Err(e) => Err(format!("Failed to run {}: {e}", bin.display())),
+        };
+
         if let Ok(mut b) = busy.lock() {
             *b = false;
         }
         if let Ok(mut fb) = feedback.lock() {
-            match res {
-                Ok(out) if out.status.success() => {
-                    *fb = Some((
-                        format!("Registered agent-root-runner MCP with {display_name}."),
-                        false,
-                    ));
-                }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let detail = if !stderr.is_empty() { stderr } else { stdout };
-                    *fb = Some((
-                        format!("{display_name} registration returned non-zero: {detail}"),
-                        true,
-                    ));
-                }
-                Err(e) => {
-                    *fb = Some((format!("Failed to run {}: {e}", bin.display()), true));
-                }
-            }
+            *fb = Some(match outcome {
+                Ok(msg) => (msg, false),
+                Err(err) => (err, true),
+            });
         }
         ctx.request_repaint();
     });
@@ -456,5 +555,21 @@ mod tests {
                 "mcp"
             ]
         );
+    }
+
+    #[test]
+    fn augmented_tool_path_includes_mise_shims_and_binary_parent() {
+        let dir = std::env::temp_dir().join(format!("arr-path-aug-{}", uuid::Uuid::new_v4()));
+        let mise_shims = dir.join(".local/share/mise/shims");
+        let bin_dir = dir.join(".bun/bin");
+        std::fs::create_dir_all(&mise_shims).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_bin = bin_dir.join("claude");
+
+        let joined = build_augmented_tool_path(Some(&dir), Some("/usr/bin"), Some(&fake_bin));
+        let entries: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert!(entries.contains(&bin_dir));
+        assert!(entries.contains(&mise_shims));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

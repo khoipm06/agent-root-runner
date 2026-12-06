@@ -103,6 +103,7 @@ impl ControlCenterApp {
                 }
             });
 
+            let is_busy = self.is_privileged_busy();
             if snap.armed && self.guardrail_edits_dirty {
                 ui.add_space(10.0);
                 ui.separator();
@@ -115,10 +116,13 @@ impl ControlCenterApp {
                         INK_PRIMARY,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(primary_button("Apply Policy")).clicked() {
+                        if ui
+                            .add_enabled(snap.online && !is_busy, primary_button("Apply Policy"))
+                            .clicked()
+                        {
                             self.request_guardrails_update();
                         }
-                        if secondary_button(ui, "Discard", true) {
+                        if secondary_button(ui, "Discard", !is_busy) {
                             self.staged_danger_mode = snap.danger_mode;
                             self.staged_disabled = snap.disabled_categories.clone();
                             self.guardrail_edits_dirty = false;
@@ -133,7 +137,7 @@ impl ControlCenterApp {
                     } else {
                         primary_button("Arm Session with Selected Policy...")
                     };
-                    if ui.add_enabled(snap.online, btn).clicked() {
+                    if ui.add_enabled(snap.online && !is_busy, btn).clicked() {
                         let args = self.build_custom_arm_base_args();
                         self.request_arm(args);
                     }
@@ -338,10 +342,9 @@ impl ControlCenterApp {
                     } else {
                         primary_button("Confirm & Apply").min_size(Vec2::new(148.0, 30.0))
                     };
-                    if ui
-                        .add_enabled(self.risk_acknowledged_checkbox, confirm_btn)
-                        .clicked()
-                    {
+                    let can_confirm =
+                        self.risk_acknowledged_checkbox && !self.is_privileged_busy();
+                    if ui.add_enabled(can_confirm, confirm_btn).clicked() {
                         self.pending_risky = None;
                         self.risk_acknowledged_checkbox = false;
                         self.execute_confirmed_risky_action(action);

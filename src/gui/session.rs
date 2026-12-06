@@ -22,6 +22,7 @@ impl ControlCenterApp {
 
     fn render_disarmed_session_view(&mut self, ui: &mut egui::Ui, snap: &DaemonSnapshot) {
         let has_staged_bypass = self.staged_danger_mode || !self.staged_disabled.is_empty();
+        let can_arm = snap.online && !self.is_privileged_busy();
 
         section_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -49,7 +50,7 @@ impl ControlCenterApp {
                     ("30 min", 1800),
                     ("1 hour", 3600),
                 ] {
-                    if secondary_button(ui, label, snap.online) {
+                    if secondary_button(ui, label, can_arm) {
                         self.request_arm(vec!["--duration".into(), secs.to_string()]);
                     }
                 }
@@ -64,7 +65,7 @@ impl ControlCenterApp {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 for (label, q) in [("5 commands", 5u64), ("10 commands", 10), ("25 commands", 25)] {
-                    if secondary_button(ui, label, snap.online) {
+                    if secondary_button(ui, label, can_arm) {
                         self.request_arm(vec!["--quota".into(), q.to_string()]);
                     }
                 }
@@ -78,7 +79,7 @@ impl ControlCenterApp {
             );
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                if secondary_button(ui, "Unlimited (Forever)", snap.online) {
+                if secondary_button(ui, "Unlimited (Forever)", can_arm) {
                     self.request_arm(vec!["--forever".into()]);
                 }
             });
@@ -195,7 +196,7 @@ impl ControlCenterApp {
                 primary_button("Arm Session")
             };
 
-            if ui.add_enabled(snap.online, btn).clicked() {
+            if ui.add_enabled(can_arm, btn).clicked() {
                 let args = self.build_custom_arm_base_args();
                 self.request_arm(args);
             }
@@ -286,6 +287,7 @@ impl ControlCenterApp {
                 });
         });
 
+        let can_extend = snap.online && !self.is_privileged_busy();
         if snap.duration_seconds.is_some() {
             ui.add_space(14.0);
             section_frame().show(ui, |ui| {
@@ -299,7 +301,7 @@ impl ControlCenterApp {
 
                 ui.horizontal_wrapped(|ui| {
                     for (label, secs) in [("+5 min", 300u64), ("+15 min", 900), ("+30 min", 1800)] {
-                        if secondary_button(ui, label, true) {
+                        if secondary_button(ui, label, can_extend) {
                             self.extend_session(Some(secs), None);
                         }
                     }
@@ -312,7 +314,10 @@ impl ControlCenterApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Minutes:").color(INK_SECONDARY));
                     ui.add(egui::DragValue::new(&mut self.extend_minutes).range(1..=1440));
-                    if ui.add(primary_button("Extend Time")).clicked() {
+                    if ui
+                        .add_enabled(can_extend, primary_button("Extend Time"))
+                        .clicked()
+                    {
                         let secs = self.extend_minutes.saturating_mul(60).max(60);
                         self.extend_session(Some(secs), None);
                     }
@@ -331,7 +336,7 @@ impl ControlCenterApp {
 
                 ui.horizontal_wrapped(|ui| {
                     for (label, q) in [("+5 commands", 5u64), ("+10 commands", 10), ("+25 commands", 25)] {
-                        if secondary_button(ui, label, true) {
+                        if secondary_button(ui, label, can_extend) {
                             self.extend_session(None, Some(q));
                         }
                     }
@@ -344,7 +349,10 @@ impl ControlCenterApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Commands:").color(INK_SECONDARY));
                     ui.add(egui::DragValue::new(&mut self.extend_quota).range(1..=100_000));
-                    if ui.add(primary_button("Extend Quota")).clicked() {
+                    if ui
+                        .add_enabled(can_extend, primary_button("Extend Quota"))
+                        .clicked()
+                    {
                         self.extend_session(None, Some(self.extend_quota.max(1)));
                     }
                 });

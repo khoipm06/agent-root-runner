@@ -3,16 +3,17 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{ActiveTab, DaemonSnapshot, WorkerFeedback};
 use crate::rpc::RpcClient;
@@ -255,6 +256,136 @@ pub(crate) fn build_rpc_arm_params(
     p
 }
 
+pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Default)]
+pub(crate) struct PrivilegedAuthHandle {
+    active_pid: Arc<Mutex<Option<u32>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PrivilegedAuthHandle {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.active_pid.lock()
+            && let Some(pid) = *guard
+        {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+
+    pub(crate) fn run_command(
+        &self,
+        mut cmd: Command,
+        timeout: Duration,
+        fallback_err: &str,
+    ) -> Result<String, String> {
+        self.cancelled.store(false, Ordering::SeqCst);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to invoke authorization helper: {e}"))?;
+        let pid = child.id();
+        if let Ok(mut slot) = self.active_pid.lock() {
+            *slot = Some(pid);
+        }
+
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut killed_reason: Option<&'static str> = None;
+        let mut kill_sent_at: Option<Instant> = None;
+
+        let wait_result = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    if killed_reason.is_none() {
+                        if self.cancelled.load(Ordering::SeqCst) {
+                            killed_reason = Some("cancelled");
+                            unsafe {
+                                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                            }
+                            kill_sent_at = Some(Instant::now());
+                        } else if Instant::now() >= deadline {
+                            killed_reason = Some("timeout");
+                            unsafe {
+                                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                            }
+                            kill_sent_at = Some(Instant::now());
+                        }
+                    } else if let Some(sent) = kill_sent_at
+                        && sent.elapsed() >= Duration::from_millis(300)
+                    {
+                        let _ = child.kill();
+                        if sent.elapsed() >= Duration::from_secs(2) {
+                            break Err("Timed out waiting for privileged helper to exit.".into());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => break Err(format!("Failed waiting for authorization helper: {e}")),
+            }
+        };
+
+        if let Ok(mut slot) = self.active_pid.lock()
+            && *slot == Some(pid)
+        {
+            *slot = None;
+        }
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if killed_reason == Some("cancelled") || self.cancelled.load(Ordering::SeqCst) {
+            return Err("Authorization cancelled.".to_string());
+        }
+        if killed_reason == Some("timeout") {
+            return Err("Authorization timed out waiting for Polkit confirmation.".to_string());
+        }
+
+        let status = wait_result?;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+        } else {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            Err(format_privileged_cmd_error(
+                status.code(),
+                &stderr,
+                &stdout,
+                fallback_err,
+            ))
+        }
+    }
+}
+
+pub(crate) fn collapse_whitespace_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn format_privileged_cmd_error(
     code: Option<i32>,
     stderr: &str,
@@ -268,18 +399,25 @@ pub(crate) fn format_privileged_cmd_error(
     if code == Some(127) && err_trim.contains("No authentication agent") {
         return "No Polkit authentication agent is active in this desktop session.".to_string();
     }
+    if err_trim.contains("Not authorized")
+        || err_trim.contains("Authentication failed")
+        || err_trim.contains("Access denied")
+        || err_trim.contains("Interactive authentication required")
+    {
+        return "Authorization rejected by Polkit (cancelled, wrong password, or another authorization prompt is already open).".to_string();
+    }
     if let Some(stripped) = err_trim.strip_prefix("Error executing command as another user: ") {
-        let clean = stripped.trim();
+        let clean = collapse_whitespace_single_line(stripped);
         if !clean.is_empty() {
-            return clean.to_string();
+            return clean;
         }
     }
     if !err_trim.is_empty() {
-        return err_trim.to_string();
+        return collapse_whitespace_single_line(err_trim);
     }
-    let out_trim = stdout.trim();
+    let out_trim = collapse_whitespace_single_line(stdout);
     if !out_trim.is_empty() {
-        return out_trim.to_string();
+        return out_trim;
     }
     match code {
         Some(c) => format!("{fallback} (exit {c})"),
@@ -296,7 +434,26 @@ pub(crate) fn build_pkexec_command(program: &OsStr) -> Command {
     cmd
 }
 
-pub(crate) fn run_root_cli(socket: &Path, subcmd_args: &[String]) -> Result<String, String> {
+pub(crate) fn build_systemctl_command(systemctl_path: &str, verb: &str) -> Command {
+    let mut cmd = Command::new(systemctl_path);
+    cmd.arg(verb).arg("agent-root-runner.service");
+    // Detach any controlling terminal so systemctl uses the desktop Polkit agent
+    // (org.freedesktop.systemd1.manage-units / manage-unit-files with auth_admin_keep)
+    // instead of attempting to open a tty password agent.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    cmd
+}
+
+pub(crate) fn run_root_cli(
+    auth: &PrivilegedAuthHandle,
+    socket: &Path,
+    subcmd_args: &[String],
+) -> Result<String, String> {
     let exe = crate::installer::resolve_executable_path();
     let mut cmd = if unsafe { libc::geteuid() } == 0 {
         Command::new(&exe)
@@ -309,19 +466,9 @@ pub(crate) fn run_root_cli(socket: &Path, subcmd_args: &[String]) -> Result<Stri
     for arg in subcmd_args {
         cmd.arg(arg);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to invoke authorization helper: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        Err(format_privileged_cmd_error(
-            out.status.code(),
-            &stderr,
-            &stdout,
-            "Authorization cancelled or command failed",
-        ))
-    }
+    auth.run_command(
+        cmd,
+        AUTH_TIMEOUT,
+        "Authorization cancelled or command failed",
+    )
 }
