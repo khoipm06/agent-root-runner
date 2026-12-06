@@ -560,13 +560,56 @@ fn tray_readiness_requires_ready_marker_and_resolves_relative_socket() {
             ],
             Some(Path::new("/var/tmp")),
         ),
-        vec![
-            ("DISPLAY".into(), ":0".into()),
-            (
-                "AGENT_ROOT_RUNNER_SOCKET".into(),
-                "/var/tmp/dev/runner.sock".into()
-            ),
-        ]
+        (
+            vec![
+                ("DISPLAY".into(), ":0".into()),
+                (
+                    "AGENT_ROOT_RUNNER_SOCKET".into(),
+                    "/var/tmp/dev/runner.sock".into()
+                ),
+            ],
+            None,
+        )
+    );
+
+    // Non-UTF-8 cwd + relative AGENT_ROOT_RUNNER_SOCKET must preserve exact raw bytes
+    // via `socket_arg` instead of corrupting them with `to_string_lossy()`, while
+    // keeping explicit CLI `--socket` precedence.
+    let non_utf8_cwd = PathBuf::from(OsString::from_vec(b"/var/tmp/dir-\xff".to_vec()));
+    let expected_non_utf8 = OsString::from_vec(b"/var/tmp/dir-\xff/dev/runner.sock".to_vec());
+    let raw_env = b"DISPLAY=:0\0AGENT_ROOT_RUNNER_SOCKET=dev/runner.sock\0";
+    let ctx_env_only = build_tray_restart_context(
+        Some(raw_env),
+        Some(b"/usr/local/bin/agent-root-runner\0tray\0"),
+        Some(&non_utf8_cwd),
+    );
+    assert_eq!(ctx_env_only.env, vec![("DISPLAY".into(), ":0".into())]);
+    assert_eq!(ctx_env_only.socket_arg, Some(expected_non_utf8.clone()));
+
+    let ctx_cli_wins = build_tray_restart_context(
+        Some(raw_env),
+        Some(b"/usr/local/bin/agent-root-runner\0--socket\0/run/explicit.sock\0tray\0"),
+        Some(&non_utf8_cwd),
+    );
+    assert_eq!(ctx_cli_wins.env, vec![("DISPLAY".into(), ":0".into())]);
+    assert_eq!(
+        ctx_cli_wins.socket_arg,
+        Some(OsString::from("/run/explicit.sock"))
+    );
+
+    // Non-UTF-8 raw AGENT_ROOT_RUNNER_SOCKET in environ must also survive losslessly.
+    let raw_non_utf8_env = b"DISPLAY=:0\0AGENT_ROOT_RUNNER_SOCKET=/var/tmp/dir-\xfe/runner.sock\0";
+    let ctx_raw_env = build_tray_restart_context(
+        Some(raw_non_utf8_env),
+        Some(b"/usr/local/bin/agent-root-runner\0tray\0"),
+        Some(Path::new("/var/tmp")),
+    );
+    assert_eq!(ctx_raw_env.env, vec![("DISPLAY".into(), ":0".into())]);
+    assert_eq!(
+        ctx_raw_env.socket_arg,
+        Some(OsString::from_vec(
+            b"/var/tmp/dir-\xfe/runner.sock".to_vec()
+        ))
     );
 
     let _ = fs::remove_dir_all(&dir);

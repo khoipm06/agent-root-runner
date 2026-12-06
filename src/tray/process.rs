@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -294,20 +295,65 @@ pub(crate) fn resolve_captured_socket_arg(arg: OsString, cwd: Option<&Path>) -> 
     }
 }
 
+pub(crate) fn parse_raw_env_socket(raw: &[u8]) -> Option<OsString> {
+    let mut found = None;
+    for entry in raw.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(b"AGENT_ROOT_RUNNER_SOCKET=")
+            && !val.is_empty()
+        {
+            found = Some(OsString::from_vec(val.to_vec()));
+        }
+    }
+    found
+}
+
 pub(crate) fn resolve_captured_env_sockets(
     env: Vec<(String, String)>,
     cwd: Option<&Path>,
-) -> Vec<(String, String)> {
-    env.into_iter()
-        .map(|(k, v)| {
-            if k == "AGENT_ROOT_RUNNER_SOCKET" {
-                let resolved = resolve_captured_socket_arg(OsString::from(v), cwd);
-                (k, resolved.to_string_lossy().into_owned())
+) -> (Vec<(String, String)>, Option<OsString>) {
+    let mut resolved_env = Vec::with_capacity(env.len());
+    let mut non_utf8_socket = None;
+    for (k, v) in env {
+        if k == "AGENT_ROOT_RUNNER_SOCKET" {
+            let resolved = resolve_captured_socket_arg(OsString::from(v), cwd);
+            if let Some(utf8) = resolved.to_str() {
+                resolved_env.push((k, utf8.to_owned()));
+                non_utf8_socket = None;
             } else {
-                (k, v)
+                non_utf8_socket = Some(resolved);
             }
-        })
-        .collect()
+        } else {
+            resolved_env.push((k, v));
+        }
+    }
+    (resolved_env, non_utf8_socket)
+}
+
+pub(crate) fn build_tray_restart_context(
+    raw_environ: Option<&[u8]>,
+    raw_cmdline: Option<&[u8]>,
+    cwd: Option<&Path>,
+) -> TrayRestartContext {
+    let (mut env, mut env_fallback_socket) = raw_environ
+        .map(|raw| resolve_captured_env_sockets(parse_desktop_environ(raw), cwd))
+        .unwrap_or_default();
+    if let Some(raw) = raw_environ
+        && let Some(raw_sock) = parse_raw_env_socket(raw)
+    {
+        let resolved = resolve_captured_socket_arg(raw_sock, cwd);
+        if resolved.to_str().is_none() {
+            env.retain(|(k, _)| k != "AGENT_ROOT_RUNNER_SOCKET");
+            env_fallback_socket = Some(resolved);
+        }
+    }
+    let cli_socket = raw_cmdline
+        .and_then(parse_tray_cmdline)
+        .flatten()
+        .map(|arg| resolve_captured_socket_arg(arg, cwd));
+    TrayRestartContext {
+        env,
+        socket_arg: cli_socket.or(env_fallback_socket),
+    }
 }
 
 pub fn capture_tray_restart_context_for_uid(uid: u32) -> TrayRestartContext {
@@ -316,15 +362,13 @@ pub fn capture_tray_restart_context_for_uid(uid: u32) -> TrayRestartContext {
         return TrayRestartContext::default();
     };
     let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
-    let env = fs::read(format!("/proc/{pid}/environ"))
-        .map(|raw| resolve_captured_env_sockets(parse_desktop_environ(&raw), cwd.as_deref()))
-        .unwrap_or_default();
-    let socket_arg = fs::read(format!("/proc/{pid}/cmdline"))
-        .ok()
-        .and_then(|raw| parse_tray_cmdline(&raw))
-        .flatten()
-        .map(|arg| resolve_captured_socket_arg(arg, cwd.as_deref()));
-    TrayRestartContext { env, socket_arg }
+    let raw_environ = fs::read(format!("/proc/{pid}/environ")).ok();
+    let raw_cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok();
+    build_tray_restart_context(
+        raw_environ.as_deref(),
+        raw_cmdline.as_deref(),
+        cwd.as_deref(),
+    )
 }
 
 struct UserPasswd {

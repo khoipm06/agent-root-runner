@@ -82,14 +82,18 @@ fn category_filtering_counts_and_export_jsonl() {
 }
 
 #[test]
-fn logs_async_data_scopes_completions_and_errors_to_source_socket() {
+fn logs_async_data_scopes_completions_and_errors_to_source_socket_and_generation() {
     let sock_a = PathBuf::from("/tmp/daemon-a.sock");
     let sock_b = PathBuf::from("/tmp/daemon-b.sock");
     let mut data = LogsAsyncData::default();
-    data.switch_socket(&sock_a);
-    data.loading = true;
-    data.finish_for_socket(
+    let gen_a1 = data.begin_request(&sock_a).expect("first A request");
+    assert!(
+        data.begin_request(&sock_a).is_none(),
+        "concurrent request on same socket while loading must be suppressed"
+    );
+    assert!(data.finish_for_socket(
         &sock_a,
+        gen_a1,
         Ok(Some(LogsQueryResult {
             lines: vec![
                 r#"{"timestamp":"2026-12-01T10:00:00Z","event_type":"ARM","session_id":"sess-a"}"#
@@ -97,19 +101,21 @@ fn logs_async_data_scopes_completions_and_errors_to_source_socket() {
             ],
             audit_log_path: Some(PathBuf::from("/tmp/a.log")),
         })),
-    );
+    ));
     assert_eq!(data.entries.len(), 1);
     assert_eq!(
         data.audit_log_path.as_deref(),
         Some(Path::new("/tmp/a.log"))
     );
 
-    // Switching to daemon B clears daemon A's records and ignores late A completions.
+    // Start a second request on A, switch away to B, then switch back to A and start a newer request.
+    let gen_a2_stale = data.begin_request(&sock_a).expect("second A request");
     data.switch_socket(&sock_b);
     assert!(data.entries.is_empty());
     assert!(data.audit_log_path.is_none());
-    data.finish_for_socket(
+    assert!(!data.finish_for_socket(
         &sock_a,
+        gen_a2_stale,
         Ok(Some(LogsQueryResult {
             lines: vec![
                 r#"{"timestamp":"2026-12-01T10:01:00Z","event_type":"DISARM","session_id":"sess-a"}"#
@@ -117,10 +123,67 @@ fn logs_async_data_scopes_completions_and_errors_to_source_socket() {
             ],
             audit_log_path: Some(PathBuf::from("/tmp/a.log")),
         })),
-    );
+    ));
     assert!(
         data.entries.is_empty(),
         "stale worker completion from old socket must be discarded"
+    );
+
+    // Reselecting A advances generation: stale in-flight gen_a2 must neither clear `loading`
+    // nor overwrite records loaded by gen_a3.
+    let gen_a3_current = data.begin_request(&sock_a).expect("reselected A request");
+    assert_ne!(gen_a2_stale, gen_a3_current);
+    assert!(data.loading);
+    assert!(!data.finish_for_socket(
+        &sock_a,
+        gen_a2_stale,
+        Ok(Some(LogsQueryResult {
+            lines: vec![
+                r#"{"timestamp":"2026-12-01T10:01:00Z","event_type":"DISARM","session_id":"stale"}"#
+                    .into(),
+            ],
+            audit_log_path: Some(PathBuf::from("/tmp/stale.log")),
+        })),
+    ));
+    assert!(
+        data.loading,
+        "stale same-socket completion must not clear loading for a newer request"
+    );
+    assert!(data.entries.is_empty());
+
+    assert!(data.finish_for_socket(
+        &sock_a,
+        gen_a3_current,
+        Ok(Some(LogsQueryResult {
+            lines: vec![
+                r#"{"timestamp":"2026-12-01T10:02:00Z","event_type":"ARM","session_id":"fresh"}"#
+                    .into(),
+            ],
+            audit_log_path: Some(PathBuf::from("/tmp/fresh.log")),
+        })),
+    ));
+    assert!(!data.loading);
+    assert_eq!(
+        data.audit_log_path.as_deref(),
+        Some(Path::new("/tmp/fresh.log"))
+    );
+    assert_eq!(data.entries.len(), 1);
+
+    // A late superseded completion arriving after gen_a3 must not overwrite fresh records.
+    assert!(!data.finish_for_socket(
+        &sock_a,
+        gen_a2_stale,
+        Ok(Some(LogsQueryResult {
+            lines: vec![
+                r#"{"timestamp":"2026-12-01T10:00:30Z","event_type":"DISARM","session_id":"stale-late"}"#
+                    .into(),
+            ],
+            audit_log_path: Some(PathBuf::from("/tmp/stale-late.log")),
+        })),
+    ));
+    assert_eq!(
+        data.audit_log_path.as_deref(),
+        Some(Path::new("/tmp/fresh.log"))
     );
 }
 

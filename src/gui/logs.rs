@@ -55,6 +55,7 @@ struct LogsQueryResult {
 #[derive(Clone, Default)]
 pub struct LogsAsyncData {
     pub source_socket: Option<PathBuf>,
+    pub request_gen: u64,
     pub audit_log_path: Option<PathBuf>,
     pub loading: bool,
     pub loaded_once: bool,
@@ -67,6 +68,7 @@ impl LogsAsyncData {
     fn switch_socket(&mut self, socket: &Path) {
         if self.source_socket.as_deref() != Some(socket) {
             self.source_socket = Some(socket.to_path_buf());
+            self.request_gen = self.request_gen.wrapping_add(1);
             self.audit_log_path = None;
             self.loading = false;
             self.loaded_once = false;
@@ -76,13 +78,25 @@ impl LogsAsyncData {
         }
     }
 
+    fn begin_request(&mut self, socket: &Path) -> Option<u64> {
+        self.switch_socket(socket);
+        if self.loading {
+            return None;
+        }
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.loading = true;
+        self.error = None;
+        Some(self.request_gen)
+    }
+
     fn finish_for_socket(
         &mut self,
         req_socket: &Path,
+        req_gen: u64,
         res: Result<Option<LogsQueryResult>, String>,
-    ) {
-        if self.source_socket.as_deref() != Some(req_socket) {
-            return;
+    ) -> bool {
+        if self.source_socket.as_deref() != Some(req_socket) || self.request_gen != req_gen {
+            return false;
         }
         self.loading = false;
         match res {
@@ -97,6 +111,7 @@ impl LogsAsyncData {
             Ok(None) => self.requires_auth = true,
             Err(e) => self.error = Some(e),
         }
+        true
     }
 }
 
@@ -643,17 +658,13 @@ impl ControlCenterApp {
     pub(crate) fn probe_logs_unprivileged(&mut self, ctx: egui::Context) {
         let data = Arc::clone(&self.logs.data);
         let (socket, limit) = (self.socket.clone(), self.logs.limit);
-        if let Ok(mut g) = data.lock() {
-            g.switch_socket(&socket);
-            if g.loading {
-                return;
-            }
-            (g.loading, g.error) = (true, None);
-        }
+        let Some(req_gen) = data.lock().ok().and_then(|mut g| g.begin_request(&socket)) else {
+            return;
+        };
         std::thread::spawn(move || {
             let res = query_logs_rpc(&socket, limit, Duration::from_secs(5));
             if let Ok(mut g) = data.lock() {
-                g.finish_for_socket(&socket, res);
+                g.finish_for_socket(&socket, req_gen, res);
             }
             ctx.request_repaint();
         });
@@ -672,10 +683,12 @@ impl ControlCenterApp {
         if !self.begin_privileged(msg) {
             return;
         }
-        if let Ok(mut g) = data.lock() {
-            g.switch_socket(&socket);
-            (g.loading, g.error) = (true, None);
-        }
+        let Some(req_gen) = data.lock().ok().and_then(|mut g| g.begin_request(&socket)) else {
+            if let Ok(mut g) = fb.lock() {
+                g.finish_privileged(None);
+            }
+            return;
+        };
         ctx.request_repaint();
 
         std::thread::spawn(move || {
@@ -699,13 +712,10 @@ impl ControlCenterApp {
                 Ok(qr) => Some((format!("Loaded {} audit records.", qr.lines.len()), false)),
                 Err(e) => Some((e.clone(), true)),
             };
-            let applied = if let Ok(mut g) = data.lock() {
-                let current = g.source_socket.as_deref() == Some(socket.as_path());
-                g.finish_for_socket(&socket, res.map(Some));
-                current
-            } else {
-                false
-            };
+            let applied = data
+                .lock()
+                .map(|mut g| g.finish_for_socket(&socket, req_gen, res.map(Some)))
+                .unwrap_or(false);
             if let Ok(mut g) = fb.lock() {
                 g.finish_privileged(if applied { notice } else { None });
             }

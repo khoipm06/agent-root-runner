@@ -162,52 +162,6 @@ fn dir_is_owned_safe_for_uid(path: &Path, uid: u32) -> bool {
     })
 }
 
-fn validate_and_fchmod_dir_0700(dir: &Path, uid: u32) -> Result<(), String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = CString::new(dir.as_os_str().as_bytes())
-        .map_err(|_| format!("Invalid runtime directory path: {}", dir.display()))?;
-    // Open with O_PATH so search-only (e.g. 0311) owner directories can be
-    // validated and repaired via `/proc/self/fd/<fd>` without following symlinks.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "Refusing unsafe runtime directory {}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let stat_rc = unsafe { libc::fstat(fd, &mut st) };
-    if stat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
-        unsafe { libc::close(fd) };
-        return Err(format!(
-            "Refusing unsafe runtime directory {} (must be a real directory owned by uid {uid})",
-            dir.display()
-        ));
-    }
-    if (st.st_mode & 0o777) != 0o700 {
-        let proc_fd = format!("/proc/self/fd/{fd}\0");
-        let rc = unsafe { libc::chmod(proc_fd.as_ptr().cast::<libc::c_char>(), 0o700) };
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        if rc != 0 {
-            return Err(format!(
-                "Cannot restrict runtime directory {}: {err}",
-                dir.display()
-            ));
-        }
-        return Ok(());
-    }
-    unsafe { libc::close(fd) };
-    Ok(())
-}
-
 fn ensure_private_fallback_runtime_dir(uid: u32) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -220,7 +174,7 @@ fn ensure_private_fallback_runtime_dir(uid: u32) -> Result<PathBuf, String> {
             ));
         }
     }
-    validate_and_fchmod_dir_0700(&dir, uid)?;
+    crate::tray::validate_and_repair_private_dir_0700(&dir, uid, "runtime directory")?;
     Ok(dir)
 }
 

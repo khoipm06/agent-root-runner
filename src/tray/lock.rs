@@ -49,6 +49,49 @@ fn dir_is_private_for_uid(path: &Path, uid: u32) -> bool {
 /// Open `dir` via `O_PATH | O_DIRECTORY | O_NOFOLLOW` so even a search-only
 /// (e.g. `0311`) owner directory can be validated by descriptor and repaired
 /// via `/proc/self/fd/<fd>` without following symlinks or pathname races.
+pub(crate) fn validate_and_repair_private_dir_0700(
+    dir: &Path,
+    uid: u32,
+    label: &str,
+) -> Result<(), String> {
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("Invalid {label} path: {}", dir.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "Refusing unsafe {label} {}: {}",
+            dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe { libc::fstat(fd, &mut st) };
+    if stat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+        unsafe { libc::close(fd) };
+        return Err(format!(
+            "Refusing unsafe {label} {} (must be a real directory owned by uid {uid})",
+            dir.display()
+        ));
+    }
+    if (st.st_mode & 0o777) != 0o700 {
+        let proc_fd = format!("/proc/self/fd/{fd}\0");
+        let chmod_rc = unsafe { libc::chmod(proc_fd.as_ptr().cast::<libc::c_char>(), 0o700) };
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if chmod_rc != 0 {
+            return Err(format!("Cannot restrict {label} {}: {err}", dir.display()));
+        }
+        return Ok(());
+    }
+    unsafe { libc::close(fd) };
+    Ok(())
+}
+
 pub(crate) fn ensure_private_dir_at_for_uid(dir: &Path, uid: u32) -> Result<(), String> {
     if unsafe { libc::geteuid() } != uid {
         return Err(format!(
@@ -65,45 +108,7 @@ pub(crate) fn ensure_private_dir_at_for_uid(dir: &Path, uid: u32) -> Result<(), 
             ));
         }
     }
-    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
-        .map_err(|_| format!("Invalid tray runtime directory path: {}", dir.display()))?;
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "Refusing unsafe tray runtime directory {}: {}",
-            dir.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let stat_rc = unsafe { libc::fstat(fd, &mut st) };
-    if stat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
-        unsafe { libc::close(fd) };
-        return Err(format!(
-            "Refusing unsafe tray runtime directory {} (must be a real directory owned by uid {uid})",
-            dir.display()
-        ));
-    }
-    if (st.st_mode & 0o777) != 0o700 {
-        let proc_fd = format!("/proc/self/fd/{fd}\0");
-        let chmod_rc = unsafe { libc::chmod(proc_fd.as_ptr().cast::<libc::c_char>(), 0o700) };
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        if chmod_rc != 0 {
-            return Err(format!(
-                "Cannot restrict tray runtime directory {}: {err}",
-                dir.display()
-            ));
-        }
-        return Ok(());
-    }
-    unsafe { libc::close(fd) };
-    Ok(())
+    validate_and_repair_private_dir_0700(dir, uid, "tray runtime directory")
 }
 
 fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {

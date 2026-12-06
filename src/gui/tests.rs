@@ -195,38 +195,46 @@ fn privileged_run_command_errors_when_stdout_pipe_remains_open_past_deadline() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let gate = dir.join("release.gate");
-    let pid_file = dir.join("holder.pid");
+    let ack = dir.join("holder.ack");
+    let ack_tmp = dir.join("holder.ack.tmp");
 
     let auth = PrivilegedAuthHandle::default();
     auth.reset();
     let mut cmd = std::process::Command::new("/bin/sh");
-    // Background subshell holds stdout open until the test writes `release.gate`,
-    // eliminating any timing flake under scheduler stalls.
+    // Background subshell holds stdout open until the test writes `release.gate`
+    // (or until the fixture dir disappears / bounded ~5s failsafe), then atomically
+    // writes `holder.ack` before exiting so cleanup never races or signals a PID.
     cmd.args([
         "-c",
-        &format!(
-            "printf 'partial'; (printf '%s' \"$$\" > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done) & exit 0",
-            pid_file.display(),
-            gate.display()
-        ),
+        "printf 'partial'; (i=0; while [ ! -f \"$1\" ] && [ -d \"$4\" ] && [ \"$i\" -lt 250 ]; do sleep 0.02; i=$((i + 1)); done; printf 'done' > \"$2\" 2>/dev/null && mv \"$2\" \"$3\" 2>/dev/null || true) & exit 0",
+        "sh",
+        gate.to_str().unwrap(),
+        ack_tmp.to_str().unwrap(),
+        ack.to_str().unwrap(),
+        dir.to_str().unwrap(),
     ]);
-    let err = auth
-        .run_command(cmd, Duration::from_millis(150), "helper failed")
-        .unwrap_err();
+    let res = auth.run_command(cmd, Duration::from_millis(150), "helper failed");
+
+    // Always release the stdout holder and wait for acknowledgment before removing
+    // the fixture directory or asserting on `res`.
     let _ = std::fs::write(&gate, b"go");
-    if let Ok(raw) = std::fs::read_to_string(&pid_file)
-        && let Ok(pid) = raw.trim().parse::<i32>()
-        && pid > 1
-    {
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+    let ack_deadline = Instant::now() + Duration::from_secs(2);
+    let mut acked = false;
+    while Instant::now() < ack_deadline {
+        if ack.exists() {
+            acked = true;
+            break;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
     let _ = std::fs::remove_dir_all(&dir);
+
+    let err = res.expect_err("incomplete stdout must return an error instead of empty Ok");
     assert!(
         err.contains("incomplete") || err.contains("Timed out"),
         "incomplete stdout must return an error instead of empty Ok: {err}"
     );
+    assert!(acked, "stdout holder did not acknowledge release within 2s");
 }
 
 #[test]

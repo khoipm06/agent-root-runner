@@ -18,6 +18,7 @@ mod dialogs;
 mod lock;
 mod process;
 use self::dialogs::*;
+pub(crate) use self::lock::validate_and_repair_private_dir_0700;
 pub use self::lock::{is_tray_running_for_uid, try_acquire_tray_lock};
 pub use self::process::*;
 
