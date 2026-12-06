@@ -11,38 +11,19 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
 };
-use serde_json::{Map, Value};
+use serde_json::Map;
 use std::{io, path::Path, time::Duration};
 
-struct AuditEntry {
-    raw: String,
-    parsed: Option<Value>,
-    time_short: String,
-    event_type: String,
-    status_badge: String,
-    uid_pid: String,
-    command: String,
-    severity: Severity,
-}
+use crate::audit_view::{AuditEntry, Severity, parse_entries};
+use crate::rpc::rpc;
 
-#[derive(Clone, Copy)]
-enum Severity {
-    Success,
-    Danger,
-    Warning,
-    Info,
-    Neutral,
-}
-
-impl Severity {
-    fn color(self) -> Color {
-        match self {
-            Severity::Success => Color::Green,
-            Severity::Danger => Color::Red,
-            Severity::Warning => Color::Yellow,
-            Severity::Info => Color::Cyan,
-            Severity::Neutral => Color::Gray,
-        }
+fn severity_color(severity: Severity) -> Color {
+    match severity {
+        Severity::Success => Color::Green,
+        Severity::Danger => Color::Red,
+        Severity::Warning => Color::Yellow,
+        Severity::Info => Color::Cyan,
+        Severity::Neutral => Color::Gray,
     }
 }
 
@@ -54,112 +35,10 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn parse_entries(lines: Vec<String>) -> Vec<AuditEntry> {
-    lines
-        .into_iter()
-        .rev()
-        .map(|raw| {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let ts = val["timestamp"].as_str().unwrap_or("").to_string();
-                let time_short = if ts.len() >= 19 {
-                    ts[..19].replace('T', " ")
-                } else {
-                    ts.clone()
-                };
-                let event_type = val["event_type"].as_str().unwrap_or("UNKNOWN").to_string();
-                let uid = val["uid"]
-                    .as_u64()
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| "-".into());
-                let pid = val["pid"]
-                    .as_i64()
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| "-".into());
-                let uid_pid = format!("{uid}/{pid}");
-                let command = val["command"].as_str().unwrap_or("").to_string();
-                let decision = val["decision"].as_str();
-                let exit_code = val["exit_code"].as_i64();
-
-                let status_badge = if let Some(code) = exit_code {
-                    format!("exit {code}")
-                } else if let Some(dec) = decision {
-                    dec.to_string()
-                } else if event_type == "ARM" {
-                    if val["forever"].as_bool() == Some(true) {
-                        "forever".into()
-                    } else if let Some(d) = val["duration_seconds"].as_u64() {
-                        format!("{d}s")
-                    } else {
-                        "-".into()
-                    }
-                } else if event_type == "ARM_EXTEND" {
-                    let s = val["extension_seconds"].as_u64().unwrap_or(0);
-                    let q = val["extension_quota"].as_u64().unwrap_or(0);
-                    match (s > 0, q > 0) {
-                        (true, true) => format!("+{s}s, +{q}q"),
-                        (true, false) => format!("+{s}s"),
-                        (false, true) => format!("+{q} cmd"),
-                        _ => "extended".into(),
-                    }
-                } else if let Some(r) = val["reason"].as_str() {
-                    r.to_string()
-                } else {
-                    "-".into()
-                };
-
-                let severity = if event_type.contains("BLOCK")
-                    || event_type.contains("FAIL")
-                    || event_type.contains("REJECT")
-                    || decision == Some("BLOCKED")
-                    || decision == Some("DENIED")
-                    || exit_code.is_some_and(|c| c != 0)
-                {
-                    Severity::Danger
-                } else if event_type == "EXEC_RESULT" && exit_code == Some(0)
-                    || decision == Some("ALLOWED")
-                {
-                    Severity::Success
-                } else if event_type == "ARM" || event_type == "ARM_EXTEND" {
-                    Severity::Warning
-                } else if event_type == "DISARM"
-                    || event_type == "DAEMON_START"
-                    || event_type == "DAEMON_STOP"
-                {
-                    Severity::Info
-                } else {
-                    Severity::Neutral
-                };
-
-                AuditEntry {
-                    raw,
-                    parsed: Some(val),
-                    time_short,
-                    event_type,
-                    status_badge,
-                    uid_pid,
-                    command,
-                    severity,
-                }
-            } else {
-                AuditEntry {
-                    raw: raw.clone(),
-                    parsed: None,
-                    time_short: "-".into(),
-                    event_type: "RAW".into(),
-                    status_badge: "-".into(),
-                    uid_pid: "-".into(),
-                    command: raw,
-                    severity: Severity::Neutral,
-                }
-            }
-        })
-        .collect()
-}
-
 fn fetch_logs(socket: &Path, limit: usize) -> Result<Vec<AuditEntry>, String> {
     let mut params = Map::new();
     params.insert("limit".into(), serde_json::json!(limit));
-    let resp = crate::rpc(socket, "logs", params, Duration::from_secs(5))?;
+    let resp = rpc(socket, "logs", params, Duration::from_secs(5))?;
     if let Some(err) = resp.get("error") {
         let msg = err["message"].as_str().unwrap_or("Unknown daemon error");
         return Err(msg.to_string());
@@ -283,7 +162,6 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
         ])
         .split(f.area());
 
-    // Header
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             " Agent Root Runner — Audit Inspector ",
@@ -297,7 +175,6 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
     .block(Block::default().borders(Borders::ALL));
     f.render_widget(header, chunks[0]);
 
-    // Table
     let header_cells = [
         "Timestamp (UTC)",
         "Event Type",
@@ -316,7 +193,7 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
     let table_header = Row::new(header_cells).height(1).bottom_margin(1);
 
     let rows = entries.iter().map(|item| {
-        let color = item.severity.color();
+        let color = severity_color(item.severity);
         let cmd_preview = if item.command.is_empty() {
             "-".to_string()
         } else {
@@ -357,7 +234,6 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
 
     f.render_stateful_widget(table, chunks[1], table_state);
 
-    // Detail Panel
     let detail_lines = if let Some(idx) = table_state.selected() {
         if let Some(entry) = entries.get(idx) {
             format_entry_details(entry)
@@ -377,7 +253,6 @@ fn draw_ui(f: &mut Frame, entries: &[AuditEntry], table_state: &mut TableState, 
         .wrap(Wrap { trim: false });
     f.render_widget(detail, chunks[2]);
 
-    // Footer
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(
             " ↑/↓, j/k ",
@@ -416,7 +291,7 @@ fn format_entry_details(entry: &AuditEntry) -> Vec<Line<'static>> {
         return vec![Line::from(entry.raw.clone())];
     };
     let mut lines = Vec::new();
-    let color = entry.severity.color();
+    let color = severity_color(entry.severity);
 
     let kv = |label: &str, v: String, val_color: Color| {
         Line::from(vec![
@@ -501,26 +376,4 @@ fn format_entry_details(entry: &AuditEntry) -> Vec<Line<'static>> {
     }
 
     lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_entries_highlights_severity_and_reverses_order() {
-        let lines = vec![
-            r#"{"timestamp":"2026-11-11T05:00:00.000Z","event_type":"ARM","uid":0,"pid":10,"duration_seconds":900}"#.to_string(),
-            r#"{"timestamp":"2026-11-11T05:01:00.000Z","event_type":"EXEC_RESULT","uid":1000,"pid":20,"command":"ls -la","exit_code":0}"#.to_string(),
-            r#"{"timestamp":"2026-11-11T05:02:00.000Z","event_type":"GUARDRAIL_BLOCKED","uid":1000,"pid":30,"command":"rm -rf /","decision":"BLOCKED"}"#.to_string(),
-        ];
-        let entries = parse_entries(lines);
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].event_type, "GUARDRAIL_BLOCKED");
-        assert!(matches!(entries[0].severity, Severity::Danger));
-        assert_eq!(entries[1].event_type, "EXEC_RESULT");
-        assert!(matches!(entries[1].severity, Severity::Success));
-        assert_eq!(entries[2].event_type, "ARM");
-        assert!(matches!(entries[2].severity, Severity::Warning));
-    }
 }
