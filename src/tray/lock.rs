@@ -7,10 +7,28 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 pub struct TrayLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
-fn dir_is_owned_safe_for_uid(path: &Path, uid: u32) -> bool {
+impl TrayLock {
+    /// Records that the StatusNotifierItem tray service finished spawning so
+    /// restart callers wait for actual tray readiness rather than lock open.
+    pub fn mark_ready(&mut self) {
+        let _ = self.file.set_len(0);
+        let _ = self.file.seek(SeekFrom::Start(0));
+        let _ = writeln!(self.file, "{}\nready", std::process::id());
+        let _ = self.file.flush();
+    }
+}
+
+pub(crate) fn parse_lock_pid_and_ready(contents: &str) -> (Option<i32>, bool) {
+    let mut lines = contents.lines();
+    let pid = lines.next().and_then(|l| l.trim().parse::<i32>().ok());
+    let ready = lines.any(|l| l.trim() == "ready");
+    (pid, ready)
+}
+
+pub(crate) fn dir_is_owned_safe_for_uid(path: &Path, uid: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         m.is_dir()
             && !m.file_type().is_symlink()
@@ -28,50 +46,86 @@ fn dir_is_private_for_uid(path: &Path, uid: u32) -> bool {
     })
 }
 
-fn ensure_private_fallback_dir(uid: u32) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
-                return None;
-            }
-            if (meta.permissions().mode() & 0o077) != 0 {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok()?;
-            }
-            dir_is_private_for_uid(&dir, uid).then_some(dir)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // Only create the fallback directory when running as that target uid.
-            if unsafe { libc::geteuid() } != uid {
-                return None;
-            }
-            fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok()?;
-            dir_is_private_for_uid(&dir, uid).then_some(dir)
-        }
-        Err(_) => None,
+/// Open `dir` without following symlinks, verify ownership on the opened
+/// descriptor, and tighten permissions to `0700` via `fchmod` on that fd.
+/// Only called when the current effective UID matches `uid` during lock creation.
+fn ensure_private_fallback_dir_for_self(uid: u32) -> Result<PathBuf, String> {
+    if unsafe { libc::geteuid() } != uid {
+        return Err(format!(
+            "Refusing to create or modify tray fallback runtime directory for uid {uid}"
+        ));
     }
+    let dir = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "Cannot create tray runtime directory {}: {e}",
+                dir.display()
+            ));
+        }
+    }
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("Invalid tray runtime directory path: {}", dir.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "Refusing unsafe tray runtime directory {}: {}",
+            dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe { libc::fstat(fd, &mut st) };
+    if stat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid {
+        unsafe { libc::close(fd) };
+        return Err(format!(
+            "Refusing unsafe tray runtime directory {} (must be a real directory owned by uid {uid})",
+            dir.display()
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        let chmod_rc = unsafe { libc::fchmod(fd, 0o700) };
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if chmod_rc != 0 {
+            return Err(format!(
+                "Cannot restrict tray runtime directory {}: {err}",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
+    }
+    unsafe { libc::close(fd) };
+    Ok(dir)
 }
 
-pub fn tray_lock_path_for_uid(uid: u32) -> PathBuf {
+/// Read-only validated lock path lookup for `uid`. Never creates or modifies
+/// directories and returns `None` when no runtime directory passes validation.
+pub fn tray_lock_path_for_uid(uid: u32) -> Option<PathBuf> {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
         let p = PathBuf::from(&runtime_dir);
         if dir_is_owned_safe_for_uid(&p, uid) {
-            return p.join("agent-root-runner-tray.lock");
+            return Some(p.join("agent-root-runner-tray.lock"));
         }
     }
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     if dir_is_owned_safe_for_uid(&run_user, uid) {
-        return run_user.join("agent-root-runner-tray.lock");
+        return Some(run_user.join("agent-root-runner-tray.lock"));
     }
-    if let Some(private) = ensure_private_fallback_dir(uid) {
-        return private.join("agent-root-runner-tray.lock");
+    let fallback = std::env::temp_dir().join(format!("agent-root-runner-runtime-{uid}"));
+    if dir_is_private_for_uid(&fallback, uid) {
+        return Some(fallback.join("agent-root-runner-tray.lock"));
     }
-    std::env::temp_dir()
-        .join(format!("agent-root-runner-runtime-{uid}"))
-        .join("agent-root-runner-tray.lock")
+    None
 }
 
 pub fn try_acquire_tray_lock() -> Result<Option<TrayLock>, String> {
@@ -80,15 +134,10 @@ pub fn try_acquire_tray_lock() -> Result<Option<TrayLock>, String> {
     if euid == 0 || uid == 0 {
         return Err("System tray indicator cannot run as root.".into());
     }
-    let path = tray_lock_path_for_uid(uid);
-    if let Some(parent) = path.parent()
-        && !dir_is_owned_safe_for_uid(parent, uid)
-    {
-        return Err(format!(
-            "Refusing unsafe tray runtime directory {} (must be owned by uid {uid} and not group/world writable)",
-            parent.display()
-        ));
-    }
+    let path = match tray_lock_path_for_uid(uid) {
+        Some(p) => p,
+        None => ensure_private_fallback_dir_for_self(uid)?.join("agent-root-runner-tray.lock"),
+    };
     try_acquire_tray_lock_at(&path)
 }
 
@@ -123,7 +172,7 @@ pub(crate) fn try_acquire_tray_lock_at(path: &Path) -> Result<Option<TrayLock>, 
         let _ = f.seek(SeekFrom::Start(0));
         let _ = writeln!(f, "{}", std::process::id());
         let _ = f.flush();
-        Ok(Some(TrayLock { _file: f }))
+        Ok(Some(TrayLock { file: f }))
     } else {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
@@ -136,7 +185,7 @@ pub(crate) fn try_acquire_tray_lock_at(path: &Path) -> Result<Option<TrayLock>, 
 }
 
 pub fn is_tray_running_for_uid(uid: u32) -> bool {
-    is_lock_held(&tray_lock_path_for_uid(uid))
+    tray_lock_path_for_uid(uid).is_some_and(|p| is_lock_held(&p))
 }
 
 /// Nonblocking, no-follow lock probe that rejects FIFOs, symlinks, and

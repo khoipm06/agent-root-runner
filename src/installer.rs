@@ -326,12 +326,13 @@ pub fn install(completions: bool) -> Result<i32, String> {
     println!("Installed desktop application entry: {APP_DESKTOP_PATH}");
 
     if let Some(ref invoker) = invoker {
+        // Use only the invoking user's captured XDG_CONFIG_HOME (never root's
+        // environment); when absent, default to the invoking user's ~/.config.
         let xdg_cfg = preserved_tray_ctx
             .env
             .iter()
             .find(|(k, _)| k == "XDG_CONFIG_HOME")
-            .map(|(_, v)| std::ffi::OsString::from(v))
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"));
+            .map(|(_, v)| std::ffi::OsString::from(v));
         if let Some(user_entry) =
             user_owned_autostart_entry_with_xdg(&invoker.home, xdg_cfg.as_deref(), invoker.uid)
         {
@@ -445,14 +446,12 @@ pub fn uninstall(purge: bool) -> Result<i32, String> {
 
     refresh_desktop_database();
 
-    if let Some(ref invoker) = invoker {
-        let xdg_cfg = captured_xdg.or_else(|| std::env::var_os("XDG_CONFIG_HOME"));
-        if let Some(user_entry) =
-            user_owned_autostart_entry_with_xdg(&invoker.home, xdg_cfg.as_deref(), invoker.uid)
-            && fs::remove_file(&user_entry).is_ok()
-        {
-            println!("Removed: {}", user_entry.display());
-        }
+    if let Some(ref invoker) = invoker
+        && let Some(user_entry) =
+            user_owned_autostart_entry_with_xdg(&invoker.home, captured_xdg.as_deref(), invoker.uid)
+        && fs::remove_file(&user_entry).is_ok()
+    {
+        println!("Removed: {}", user_entry.display());
     }
 
     let _ = systemctl(&["daemon-reload"]);

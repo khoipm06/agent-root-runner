@@ -58,18 +58,15 @@ pub(super) fn prepare_socket(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn bind_socket(path: &Path) -> Result<UnixListener, String> {
-    bind_socket_with_mode(path, unsafe { libc::geteuid() } == 0)
-}
-
-pub(crate) fn bind_socket_with_mode(
-    path: &Path,
-    root_daemon: bool,
-) -> Result<UnixListener, String> {
+pub(crate) fn socket_bind_umask(root_daemon: bool) -> libc::mode_t {
     // Non-root sockets stay owner-only (0600) so an existing 0750 parent never
     // grants another group member connect/management access. Root system
     // sockets keep 0660 for the configured management group.
-    let umask = UmaskGuard::set(if root_daemon { 0o117 } else { 0o177 });
+    if root_daemon { 0o117 } else { 0o177 }
+}
+
+pub(super) fn bind_socket(path: &Path) -> Result<UnixListener, String> {
+    let umask = UmaskGuard::set(socket_bind_umask(unsafe { libc::geteuid() } == 0));
     let listener =
         UnixListener::bind(path).map_err(|e| format!("Cannot bind {}: {e}", path.display()))?;
     drop(umask);

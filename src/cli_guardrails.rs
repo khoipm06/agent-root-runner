@@ -124,7 +124,7 @@ pub fn policy_risk_scope(policy: &GuardrailPolicy) -> String {
     let mut effective = policy.clone();
     effective.normalize();
     if effective.disable_all {
-        return "Dangerous Mode (skip all 13 guardrail categories, environment variable blacklist, and child rlimits)"
+        return "Dangerous Mode (skip all 13 guardrail categories, environment variable blacklist, child rlimits, and raise command timeout limit to 24h)"
             .to_string();
     }
     let cats: Vec<&str> = effective

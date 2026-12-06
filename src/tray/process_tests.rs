@@ -409,6 +409,13 @@ fn stale_reused_pid_in_lockfile_is_ignored_and_readonly_lock_probe_works() {
 }
 
 #[test]
+fn fifo_probe_subprocess_entry() {
+    if let Ok(path) = std::env::var("ARR_FIFO_PROBE_PATH") {
+        assert!(!is_lock_held(Path::new(&path)));
+    }
+}
+
+#[test]
 fn tray_lock_rejects_symlinks_and_nonblocking_fifo_probe() {
     let dir = std::env::temp_dir().join(format!(
         "arr-tray-sec-{}-{}",
@@ -426,13 +433,99 @@ fn tray_lock_rejects_symlinks_and_nonblocking_fifo_probe() {
     assert_eq!(fs::read_to_string(&victim).unwrap(), "preserve");
     assert!(!is_lock_held(&symlink_lock));
 
-    // FIFO lock path must return false immediately without blocking.
+    // FIFO lock path must return false promptly; run inside a bounded subprocess
+    // so a blocking-open regression fails on timeout instead of hanging the suite.
     let fifo = dir.join("fifo.lock");
     let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-    let started = Instant::now();
-    assert!(!is_lock_held(&fifo));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let mut probe = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tray::process::tests::fifo_probe_subprocess_entry",
+            "--nocapture",
+        ])
+        .env("ARR_FIFO_PROBE_PATH", &fifo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match probe.try_wait().unwrap() {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = probe.kill();
+                let _ = probe.wait();
+                panic!("is_lock_held blocked on FIFO past 3s deadline");
+            }
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    assert!(status.success(), "FIFO probe subprocess failed: {status}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tray_readiness_requires_ready_marker_and_resolves_relative_socket() {
+    let dir = std::env::temp_dir().join(format!(
+        "arr-tray-ready-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let proc_root = dir.join("proc");
+    fs::create_dir_all(&proc_root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let pid = std::process::id() as i32;
+    let fake_self = pid + 100_000;
+    let tray_dir = proc_root.join(pid.to_string());
+    fs::create_dir_all(&tray_dir).unwrap();
+    fs::write(
+        tray_dir.join("status"),
+        format!("Name:\tagent-root-runn\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+    )
+    .unwrap();
+    fs::write(
+        tray_dir.join("cmdline"),
+        b"/usr/local/bin/agent-root-runner\0tray\0",
+    )
+    .unwrap();
+
+    let lock_path = dir.join("tray.lock");
+    let mut lock = try_acquire_tray_lock_at(&lock_path).unwrap().unwrap();
+    // Pre-spawn lock holds PID without readiness marker: not ready yet.
+    assert_eq!(
+        resolve_tray_pid_at(&lock_path, &proc_root, uid, fake_self),
+        Some(pid)
+    );
+    assert_eq!(
+        resolve_ready_tray_pid_at(&lock_path, &proc_root, uid, fake_self),
+        None
+    );
+
+    // After tray.spawn() calls mark_ready(), restart readiness check succeeds.
+    lock.mark_ready();
+    assert_eq!(
+        resolve_ready_tray_pid_at(&lock_path, &proc_root, uid, fake_self),
+        Some(pid)
+    );
+    drop(lock);
+
+    assert_eq!(
+        resolve_captured_socket_arg(
+            OsString::from("dev/runner.sock"),
+            Some(Path::new("/var/tmp"))
+        ),
+        OsString::from("/var/tmp/dev/runner.sock")
+    );
+    assert_eq!(
+        resolve_captured_socket_arg(
+            OsString::from("/run/custom.sock"),
+            Some(Path::new("/var/tmp"))
+        ),
+        OsString::from("/run/custom.sock")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

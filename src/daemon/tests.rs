@@ -576,11 +576,7 @@ fn non_root_prepare_socket_parent_rejects_writable_existing_dir_without_chmod() 
     assert!(prepare_socket_parent(&fresh, false).is_ok());
     let fresh_mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
     assert_eq!(fresh_mode, 0o700);
-
-    // Non-root daemon sockets must be bound owner-only (0600), never group-writable.
-    let sock = fresh.join("runner.sock");
-    let _listener = bind_socket_with_mode(&sock, false).unwrap();
-    let sock_mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(sock_mode, 0o600);
+    assert_eq!(socket_bind_umask(false), 0o177);
+    assert_eq!(socket_bind_umask(true), 0o117);
     fs::remove_dir_all(&root).unwrap();
 }

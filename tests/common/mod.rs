@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -34,9 +34,23 @@ pub struct Harness {
     pub audit: PathBuf,
     pub child: Child,
 }
+fn harness_base_dir() -> PathBuf {
+    // Under root, `/tmp` is world-writable and fails root mutation ancestor
+    // guardrails; use root-owned `/run` so normal root probes stay executable.
+    if unsafe { libc::geteuid() } == 0
+        && let Ok(meta) = fs::symlink_metadata("/run")
+        && meta.is_dir()
+        && meta.uid() == 0
+        && (meta.permissions().mode() & 0o022) == 0
+    {
+        return PathBuf::from("/run");
+    }
+    std::env::temp_dir()
+}
+
 impl Harness {
     pub fn start(allow_user_arm: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = harness_base_dir().join(format!(
             "arr-native-{}-{}",
             std::process::id(),
             Uuid::new_v4()
@@ -85,7 +99,18 @@ impl Drop for Harness {
             unsafe {
                 libc::kill(self.child.id() as i32, libc::SIGTERM);
             }
-            let _ = self.child.wait();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         let _ = fs::remove_dir_all(&self.dir);
     }

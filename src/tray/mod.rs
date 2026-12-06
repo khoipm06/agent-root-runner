@@ -437,7 +437,7 @@ pub fn run_tray(socket_override: Option<&Path>) -> Result<i32, String> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let _lock = match try_acquire_tray_lock()? {
+    let mut lock = match try_acquire_tray_lock()? {
         Some(lock) => lock,
         None => {
             println!("Agent Root Runner tray indicator is already running.");
@@ -455,6 +455,8 @@ pub fn run_tray(socket_override: Option<&Path>) -> Result<i32, String> {
     let handle = tray
         .spawn()
         .map_err(|e| format!("Failed to spawn system tray indicator: {e}"))?;
+    lock.mark_ready();
+    let _lock = lock;
 
     println!("Agent Root Runner system tray indicator started.");
 
@@ -467,88 +469,102 @@ pub fn run_tray(socket_override: Option<&Path>) -> Result<i32, String> {
         }
 
         let resp = client.call("status", Map::new(), Duration::from_secs(2));
+        let status_socket = client.socket_path().to_path_buf();
         let gr_resp = client
             .call("guardrails_status", Map::new(), Duration::from_secs(2))
             .ok();
         let active_socket = client.socket_path().to_path_buf();
+        let same_daemon = active_socket == status_socket;
 
-        let mut status_sid: Option<String> = None;
-        if let Ok(v) = &resp
-            && let Some(res) = v.get("result")
-        {
-            let is_armed = res["is_armed"].as_bool().unwrap_or(false);
-            let session_id = res["session_id"].as_str().map(|s| s.to_string());
-            status_sid = session_id.clone();
-            if session_id != notified_session_id {
-                notified_session_id = session_id;
-                notified_expiry = false;
-            }
-
-            if is_armed
-                && !res["forever"].as_bool().unwrap_or(false)
-                && let Some(rem) = res["remaining_seconds"].as_f64()
+        if same_daemon {
+            let mut status_sid: Option<String> = None;
+            if let Ok(v) = &resp
+                && let Some(res) = v.get("result")
             {
-                if rem <= 60.0 && !notified_expiry {
-                    send_desktop_notification(
-                        "Agent Root Runner: ARM Expiring Soon",
-                        "Privileged access will expire in less than 1 minute. Click tray to extend.",
-                        "critical",
-                    );
-                    notified_expiry = true;
-                } else if rem > 60.0 {
+                let is_armed = res["is_armed"].as_bool().unwrap_or(false);
+                let session_id = res["session_id"].as_str().map(|s| s.to_string());
+                status_sid = session_id.clone();
+                if session_id != notified_session_id {
+                    notified_session_id = session_id;
                     notified_expiry = false;
                 }
+
+                if is_armed
+                    && !res["forever"].as_bool().unwrap_or(false)
+                    && let Some(rem) = res["remaining_seconds"].as_f64()
+                {
+                    if rem <= 60.0 && !notified_expiry {
+                        send_desktop_notification(
+                            "Agent Root Runner: ARM Expiring Soon",
+                            "Privileged access will expire in less than 1 minute. Click tray to extend.",
+                            "critical",
+                        );
+                        notified_expiry = true;
+                    } else if rem > 60.0 {
+                        notified_expiry = false;
+                    }
+                }
             }
-        }
 
-        let verified_policy = gr_resp
-            .as_ref()
-            .and_then(|v| v.get("result"))
-            .and_then(|gr| {
-                let gr_armed = gr["is_armed"].as_bool()?;
-                let gr_sid = gr["session_id"].as_str().map(str::to_string);
-                Some((
-                    gr_armed,
-                    gr_sid,
-                    gr["danger_mode"].as_bool().unwrap_or(false),
-                    gr["disabled_categories"]
-                        .as_array()
-                        .map(Vec::len)
-                        .unwrap_or(0),
-                ))
-            });
+            let verified_policy = gr_resp
+                .as_ref()
+                .and_then(|v| v.get("result"))
+                .and_then(|gr| {
+                    let gr_armed = gr["is_armed"].as_bool()?;
+                    let gr_sid = gr["session_id"].as_str().map(str::to_string);
+                    Some((
+                        gr_armed,
+                        gr_sid,
+                        gr["danger_mode"].as_bool().unwrap_or(false),
+                        gr["disabled_categories"]
+                            .as_array()
+                            .map(Vec::len)
+                            .unwrap_or(0),
+                    ))
+                });
 
-        let updated = handle.update(|tray| {
-            tray.socket = active_socket.clone();
-            match resp {
-                Ok(v) => {
-                    if let Some(res) = v.get("result") {
-                        tray.available = true;
-                        tray.armed = res["is_armed"].as_bool().unwrap_or(false);
-                        tray.forever = res["forever"].as_bool().unwrap_or(false);
-                        tray.remaining_seconds =
-                            res["remaining_seconds"].as_f64().map(|v| v.round() as u64);
-                        tray.quota_remaining = res["quota_remaining"].as_u64();
-                        tray.commands_executed = res["commands_executed"].as_u64().unwrap_or(0);
-                        if !tray.armed {
-                            tray.policy_known = true;
-                            tray.danger_mode = false;
-                            tray.disabled_guardrails_count = 0;
-                        } else if let Some((gr_armed, gr_sid, danger_mode, disabled_count)) =
-                            verified_policy.as_ref()
-                            && *gr_armed
-                            && status_sid.is_some()
-                            && *gr_sid == status_sid
-                        {
-                            tray.policy_known = true;
-                            tray.danger_mode = *danger_mode;
-                            tray.disabled_guardrails_count = *disabled_count;
+            let updated = handle.update(|tray| {
+                tray.socket = active_socket.clone();
+                match resp {
+                    Ok(v) => {
+                        if let Some(res) = v.get("result") {
+                            tray.available = true;
+                            tray.armed = res["is_armed"].as_bool().unwrap_or(false);
+                            tray.forever = res["forever"].as_bool().unwrap_or(false);
+                            tray.remaining_seconds =
+                                res["remaining_seconds"].as_f64().map(|v| v.round() as u64);
+                            tray.quota_remaining = res["quota_remaining"].as_u64();
+                            tray.commands_executed = res["commands_executed"].as_u64().unwrap_or(0);
+                            if !tray.armed {
+                                tray.policy_known = true;
+                                tray.danger_mode = false;
+                                tray.disabled_guardrails_count = 0;
+                            } else if let Some((gr_armed, gr_sid, danger_mode, disabled_count)) =
+                                verified_policy.as_ref()
+                                && *gr_armed
+                                && status_sid.is_some()
+                                && *gr_sid == status_sid
+                            {
+                                tray.policy_known = true;
+                                tray.danger_mode = *danger_mode;
+                                tray.disabled_guardrails_count = *disabled_count;
+                            } else {
+                                tray.policy_known = false;
+                                tray.danger_mode = false;
+                                tray.disabled_guardrails_count = 0;
+                            }
                         } else {
-                            tray.policy_known = false;
+                            tray.available = false;
+                            tray.armed = false;
+                            tray.forever = false;
+                            tray.remaining_seconds = None;
+                            tray.quota_remaining = None;
+                            tray.policy_known = true;
                             tray.danger_mode = false;
                             tray.disabled_guardrails_count = 0;
                         }
-                    } else {
+                    }
+                    Err(_) => {
                         tray.available = false;
                         tray.armed = false;
                         tray.forever = false;
@@ -559,21 +575,11 @@ pub fn run_tray(socket_override: Option<&Path>) -> Result<i32, String> {
                         tray.disabled_guardrails_count = 0;
                     }
                 }
-                Err(_) => {
-                    tray.available = false;
-                    tray.armed = false;
-                    tray.forever = false;
-                    tray.remaining_seconds = None;
-                    tray.quota_remaining = None;
-                    tray.policy_known = true;
-                    tray.danger_mode = false;
-                    tray.disabled_guardrails_count = 0;
-                }
-            }
-        });
+            });
 
-        if updated.is_none() {
-            break;
+            if updated.is_none() {
+                break;
+            }
         }
 
         for _ in 0..20 {

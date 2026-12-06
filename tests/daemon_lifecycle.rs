@@ -50,6 +50,20 @@ fn assert_pid_exited_within(pid: i32, timeout: Duration, context: &str) {
 #[test]
 fn paired_backtick_command_does_not_crash_daemon() {
     let mut h = Harness::start(true);
+    let sock_mode = fs::symlink_metadata(&h.socket)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let expected_mode = if unsafe { libc::geteuid() } == 0 {
+        0o660
+    } else {
+        0o600
+    };
+    assert_eq!(
+        sock_mode, expected_mode,
+        "daemon socket permissions must stay owner-only when unprivileged and 0660 under root"
+    );
     h.arm(30, None);
     let response = call(&h.socket, "exec", json!({"command":"echo `id -u`"})).unwrap();
     assert!(
@@ -389,24 +403,61 @@ fn native_mcp_stdout_is_only_json_rpc() {
 }
 
 #[test]
-fn mcp_ping_stays_responsive_during_blocking_tool_call() {
+fn mcp_ping_stays_responsive_and_queued_tool_calls_serialize_cleanly() {
+    use std::sync::mpsc;
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
     let h = Harness::start(true);
     h.arm(30, None);
-    let mut child = Command::new(BIN)
-        .arg("mcp")
-        .arg("--socket")
-        .arg(&h.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut child = KillOnDrop(
+        Command::new(BIN)
+            .arg("mcp")
+            .arg("--socket")
+            .arg(&h.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
+    // Queue a slow command, a second command behind it, and a ping; ping must
+    // reply immediately without blocking, and the queued command must serialize
+    // before its own timeout window starts.
     writeln!(
         input,
         "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"run_privileged_command\",\"arguments\":{{\"command\":\"sleep 2 && echo slow-done\",\"timeout\":10}}}}}}"
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{{\"name\":\"run_privileged_command\",\"arguments\":{{\"command\":\"echo queued-done\",\"timeout\":1}}}}}}"
     )
     .unwrap();
     let ping_sent = Instant::now();
@@ -417,8 +468,9 @@ fn mcp_ping_stays_responsive_during_blocking_tool_call() {
     .unwrap();
     input.flush().unwrap();
 
-    let mut first_line = String::new();
-    reader.read_line(&mut first_line).unwrap();
+    let first_line = line_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("MCP ping timed out without replying");
     let first: Value = serde_json::from_str(&first_line).unwrap();
     assert_eq!(
         first["id"], 11,
@@ -432,12 +484,31 @@ fn mcp_ping_stays_responsive_during_blocking_tool_call() {
     );
 
     drop(input);
-    let mut second_line = String::new();
-    reader.read_line(&mut second_line).unwrap();
+    let second_line = line_rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("slow MCP tool call did not reply in time");
     let second: Value = serde_json::from_str(&second_line).unwrap();
     assert_eq!(second["id"], 10);
     assert_eq!(second["result"]["content"][0]["text"], "slow-done\n");
-    assert!(child.wait().unwrap().success());
+
+    let third_line = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("queued MCP tool call did not reply in time");
+    let third: Value = serde_json::from_str(&third_line).unwrap();
+    assert_eq!(third["id"], 12);
+    assert_eq!(third["result"]["content"][0]["text"], "queued-done\n");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.0.try_wait().unwrap() {
+            Some(st) => break st,
+            None if Instant::now() >= exit_deadline => {
+                panic!("MCP server did not exit cleanly after EOF");
+            }
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(status.success(), "MCP exited non-zero: {status}");
 }
 
 #[test]

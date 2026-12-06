@@ -382,11 +382,18 @@ pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
             );
             return;
         };
-        let generation = snapshot["generation"].as_u64().map(|g| g.to_string());
+        let Some(generation) = snapshot["generation"].as_u64().map(|g| g.to_string()) else {
+            send_desktop_notification(
+                "Agent Root Runner — Dangerous Mode",
+                "Could not determine active guardrail policy revision.",
+                "critical",
+            );
+            return;
+        };
 
         let warning_text = format!(
             "Enable Dangerous Mode for session {session_id}?\n\n\
-            All 13 OS safety guardrails, environment filters, and child resource limits will be skipped until disarm.\n\
+            All 13 OS safety guardrails, environment filters, and child resource limits will be skipped, and command timeouts can run up to 24 hours instead of 1 hour.\n\
             Confirm only if you accept full responsibility for agent actions in this session."
         );
         let confirmed = if Path::new("/usr/bin/kdialog").exists() {
@@ -422,11 +429,14 @@ pub(super) fn prompt_tray_danger_mode(socket: PathBuf) {
         };
 
         if confirmed {
-            let mut args = vec!["disable-all", "--accept-risk", "--session-id", &session_id];
-            if let Some(ref rev) = generation {
-                args.push("--generation");
-                args.push(rev.as_str());
-            }
+            let args = vec![
+                "disable-all",
+                "--accept-risk",
+                "--session-id",
+                &session_id,
+                "--generation",
+                &generation,
+            ];
             spawn_guardrails(&socket, &args);
         }
     });
