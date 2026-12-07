@@ -1,4 +1,5 @@
-use crate::state::{Admission, StateMachine};
+use crate::guardrails::GuardrailPolicy;
+use crate::state::{ActiveProcess, Admission, StateMachine};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -100,6 +101,7 @@ fn prohibited_env_name(name: &str) -> bool {
         || PROHIBITED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+#[derive(Debug)]
 pub enum ExecError {
     InvalidEnv(String),
     InvalidWorkdir(String),
@@ -136,7 +138,15 @@ impl Executor {
             user_mode,
         }
     }
+    #[cfg(test)]
     fn environment(&self, input: Option<&Value>) -> Result<HashMap<String, String>, ExecError> {
+        self.validate_environment(input, &GuardrailPolicy::default())
+    }
+    pub fn validate_environment(
+        &self,
+        input: Option<&Value>,
+        policy: &GuardrailPolicy,
+    ) -> Result<HashMap<String, String>, ExecError> {
         let mut e = HashMap::from([
             (
                 "PATH".into(),
@@ -165,34 +175,43 @@ impl Executor {
                 "Invalid params: 'env' must be an object of strings".into(),
             ));
         };
+        Self::validate_env_entries(map, policy).map_err(ExecError::InvalidEnv)?;
+        for (k, v) in map {
+            if let Some(value) = v.as_str() {
+                e.insert(k.clone(), value.into());
+            }
+        }
+        Ok(e)
+    }
+
+    pub fn validate_env_entries(
+        map: &serde_json::Map<String, Value>,
+        policy: &GuardrailPolicy,
+    ) -> Result<(), String> {
+        let bypass_blacklist = policy.bypasses_env_blacklist();
         for (k, v) in map {
             let Some(value) = v.as_str() else {
-                return Err(ExecError::InvalidEnv(format!(
-                    "Environment key and value must be strings: {k:?}"
-                )));
+                return Err(format!("Environment key and value must be strings: {k:?}"));
             };
             let b = k.as_bytes();
             if b.is_empty()
                 || !(b[0].is_ascii_alphabetic() || b[0] == b'_')
                 || !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
             {
-                return Err(ExecError::InvalidEnv(format!(
-                    "Malformed environment variable name: {k:?}"
-                )));
+                return Err(format!("Malformed environment variable name: {k:?}"));
             }
             if k.contains('\0') || value.contains('\0') {
-                return Err(ExecError::InvalidEnv(format!(
-                    "Null bytes forbidden in environment: {k:?}"
-                )));
+                return Err(format!("Null bytes forbidden in environment: {k:?}"));
             }
-            if prohibited_env_name(k) {
-                return Err(ExecError::InvalidEnv(format!(
+            if (!bypass_blacklist && prohibited_env_name(k))
+                || (!policy.disable_all && matches!(k.as_str(), "PATH" | "BASH_ENV" | "ENV"))
+            {
+                return Err(format!(
                     "Prohibited environment variable injection detected: {k}"
-                )));
+                ));
             }
-            e.insert(k.clone(), value.into());
         }
-        Ok(e)
+        Ok(())
     }
     pub fn resolve_workdir(&self, path: Option<&str>) -> Result<ResolvedWorkdir, ExecError> {
         let raw = path.filter(|s| !s.is_empty()).unwrap_or(
@@ -231,7 +250,7 @@ impl Executor {
         let rc = unsafe {
             libc::faccessat(
                 directory.as_raw_fd(),
-                b".\0".as_ptr() as *const libc::c_char,
+                c".".as_ptr(),
                 libc::R_OK | libc::X_OK,
                 libc::AT_EACCESS,
             )
@@ -289,14 +308,11 @@ impl Executor {
                 truncated: false,
             });
         }
-        let env = self.environment(env)?;
+        let env = self.validate_environment(env, &admission.policy)?;
         let start = Instant::now();
-        // The RPC layer clamps `timeout` to (0, 3600] and rejects
-        // non-finite values, but `execute` is also a public API:
-        // from_secs_f64 panics on negative/NaN input, and a panic aborts
-        // this daemon — so clamp defensively here.
+        let max_timeout = admission.policy.max_timeout_seconds();
         let timeout = if timeout.is_finite() {
-            timeout.clamp(0.0, 3600.0)
+            timeout.clamp(0.0, max_timeout)
         } else {
             0.0
         };
@@ -305,11 +321,9 @@ impl Executor {
             .deadline
             .map(|arm_deadline| arm_deadline.min(user_deadline))
             .unwrap_or(user_deadline);
+        let bypass_rlimits = admission.policy.bypasses_rlimits();
         let (cpu_soft, cpu_hard) = cpu_rlimits_for(deadline.saturating_duration_since(start));
-        // Fork-bomb bound for a non-root child, sampled before the spawn so
-        // the limit can never sit below the uid's live task count (see
-        // NPROC_FORK_MARGIN). Root children skip the limit entirely.
-        let nproc_bound = if unsafe { libc::geteuid() } != 0 {
+        let nproc_bound = if !bypass_rlimits && unsafe { libc::geteuid() } != 0 {
             Some(
                 (uid_task_count(unsafe { libc::getuid() }) as libc::rlim_t)
                     .saturating_add(NPROC_FORK_MARGIN),
@@ -336,36 +350,28 @@ impl Executor {
                     return Err(std::io::Error::last_os_error());
                 }
                 set_limit("RLIMIT_CORE", libc::RLIMIT_CORE, 0, 0)?;
-                set_limit("RLIMIT_NOFILE", libc::RLIMIT_NOFILE, 1024, 1024)?;
-                // RLIMIT_NPROC binds only for a non-root child: the kernel
-                // exempts UID 0 (and CAP_SYS_RESOURCE/CAP_SYS_ADMIN
-                // holders) from fork() user-process accounting, so
-                // applying it to a root child is a no-op. For a root child
-                // the limit stays unset and its process count is bounded
-                // by other means — the deployment's cgroup `pids` limit
-                // (systemd TasksMax=) and this executor's post-run SIGKILL
-                // process-tree sweep. For a non-root child the fork bomb
-                // is bounded to NPROC_FORK_MARGIN tasks above its uid's
-                // ambient count, sampled before the spawn.
-                if libc::geteuid() != 0 {
-                    if let Some(bound) = nproc_bound {
+                if !bypass_rlimits {
+                    set_limit("RLIMIT_NOFILE", libc::RLIMIT_NOFILE, 1024, 1024)?;
+                    if libc::geteuid() != 0
+                        && let Some(bound) = nproc_bound
+                    {
                         set_limit("RLIMIT_NPROC", libc::RLIMIT_NPROC, bound, bound)?;
                     }
+                    set_limit("RLIMIT_CPU", libc::RLIMIT_CPU, cpu_soft, cpu_hard)?;
+                    set_limit(
+                        "RLIMIT_FSIZE",
+                        libc::RLIMIT_FSIZE,
+                        500 * 1024 * 1024,
+                        500 * 1024 * 1024,
+                    )?;
                 }
-                set_limit("RLIMIT_CPU", libc::RLIMIT_CPU, cpu_soft, cpu_hard)?;
-                set_limit(
-                    "RLIMIT_FSIZE",
-                    libc::RLIMIT_FSIZE,
-                    500 * 1024 * 1024,
-                    500 * 1024 * 1024,
-                )?;
                 if arm_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
                 }
                 Ok(())
             });
         }
-        let spawn_permit = self
+        let mut spawn_permit = self
             .state
             .spawn_permit(admission)
             .map_err(ExecError::AdmissionInvalid)?;
@@ -384,6 +390,7 @@ impl Executor {
             }
         };
         let pgid = child.id() as i32;
+        let active_proc = spawn_permit.register_child(pgid);
         self.pgid.store(pgid, Ordering::SeqCst);
         drop(spawn_permit);
         let stdout = child
@@ -412,14 +419,19 @@ impl Executor {
         });
         let mut timed_out = false;
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
+            match active_proc.try_wait(&mut child) {
+                Ok(Some(s)) => {
+                    if s.signal() == Some(libc::SIGKILL)
+                        && (Instant::now() >= deadline || self.state.admission_expired(admission))
+                    {
+                        timed_out = true;
+                    }
+                    break s;
+                }
                 Ok(None) if Instant::now() >= deadline => {
                     timed_out = true;
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                    break wait_after_kill(&mut child, &readers_stop)?;
+                    active_proc.kill_group();
+                    break wait_after_kill(&mut child, &active_proc, &readers_stop)?;
                 }
                 Ok(None) => {
                     let sleep_for = deadline
@@ -436,17 +448,13 @@ impl Executor {
                     // storm cannot spin this loop forever.
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        unsafe {
-                            libc::kill(-pgid, libc::SIGKILL);
-                        }
-                        break wait_after_kill(&mut child, &readers_stop)?;
+                        active_proc.kill_group();
+                        break wait_after_kill(&mut child, &active_proc, &readers_stop)?;
                     }
                     thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) => {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
+                    active_proc.kill_group();
                     // This executor is abandoning the execution: make sure
                     // the readers stop too instead of polling a pipe that
                     // an unkilled descendant might still hold open.
@@ -456,14 +464,12 @@ impl Executor {
             }
         };
         let ms = (start.elapsed().as_secs_f64() * 1000. * 100.).round() / 100.;
-        // The direct child has been reaped: clear the published pgid
-        // immediately — before any of the potentially slow cleanup below —
-        // so a concurrent disarm/expiry can never signal a stale, possibly
-        // recycled PID.
+        // The direct child and its process tree were swept and reaped atomically
+        // inside `ActiveProcess::try_wait` / `wait`: clear the published pgid
+        // immediately so no stale PID remains published.
         let _ = self
             .pgid
             .compare_exchange(pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
-        kill_process_tree(pgid);
         // Tell the readers to stop, then take whatever they drained within
         // a bounded handoff window. On timeout the execution proceeds with
         // partial output flagged as truncated instead of wedging the
@@ -530,6 +536,20 @@ pub fn enable_child_subreaper() -> std::io::Result<()> {
     }
 }
 
+fn is_child_subreaper() -> bool {
+    let mut flag: libc::c_int = 0;
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_GET_CHILD_SUBREAPER,
+            &mut flag as *mut libc::c_int,
+            0,
+            0,
+            0,
+        )
+    };
+    rc == 0 && flag != 0
+}
+
 /// Kill the ordinary process group and descendants that moved into other
 /// sessions. The daemon is configured as a Linux child subreaper, so detached
 /// grandchildren become visible in its /proc children list and can be reaped.
@@ -543,14 +563,17 @@ pub fn kill_process_tree(root_pid: i32) {
     }
 
     let daemon_pid = unsafe { libc::getpid() };
+    let reap_adopted = is_child_subreaper();
     let mut empty_passes = 0;
     for _ in 0..100 {
         let mut victims = Vec::new();
         let mut visited = std::collections::HashSet::new();
         collect_descendants(root_pid, &mut visited, &mut victims);
-        let mut adopted = process_children(daemon_pid);
-        adopted.retain(|pid| *pid != root_pid);
-        victims.extend(adopted);
+        if reap_adopted {
+            let mut adopted = process_children(daemon_pid);
+            adopted.retain(|pid| *pid != root_pid);
+            victims.extend(adopted);
+        }
         victims.sort_unstable();
         victims.dedup();
 
@@ -647,9 +670,10 @@ fn collect_drained(rx: &mpsc::Receiver<DrainedOutput>) -> DrainedOutput {
 /// never be left running unbounded on this executor's behalf.
 fn wait_after_kill(
     child: &mut std::process::Child,
+    active_proc: &ActiveProcess,
     readers_stop: &AtomicBool,
 ) -> Result<std::process::ExitStatus, ExecError> {
-    match child.wait() {
+    match active_proc.wait(child) {
         Ok(status) => Ok(status),
         Err(e) => {
             readers_stop.store(true, Ordering::Relaxed);
@@ -798,223 +822,4 @@ pub fn error(e: ExecError) -> (i64, String, Value) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::audit::AuditLogger;
-    use crate::state::StateMachine;
-    use serde_json::json;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
-    /// An `Executor` wired to a throwaway audit log; nothing here spawns
-    /// the daemon or touches its production socket.
-    fn test_executor() -> Executor {
-        let audit = std::env::temp_dir().join(format!(
-            "arr-executor-unit-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let logger = Arc::new(AuditLogger::open(audit.to_str(), true).unwrap());
-        // The logger keeps an open fd, so the path can go away immediately.
-        let _ = fs::remove_file(&audit);
-        let pgid = Arc::new(AtomicI32::new(0));
-        let state = Arc::new(StateMachine::new(logger, pgid.clone(), false));
-        Executor::new(pgid, state, true)
-    }
-
-    #[test]
-    fn env_blacklist_rejects_tool_and_interpreter_hooks() {
-        let executor = test_executor();
-        for name in [
-            "PAGER",
-            "JAVA_TOOL_OPTIONS",
-            "_JAVA_OPTIONS",
-            "LOCPATH",
-            "NLSPATH",
-            "CURL_HOME",
-            "WGETRC",
-            "SSH_ASKPASS",
-            "SUDO_ASKPASS",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "PERL5LIB",
-            "RUBYOPT",
-            "NODE_OPTIONS",
-        ] {
-            let env = json!({ name: "/tmp/controlled-by-client" });
-            assert!(
-                matches!(
-                    executor.environment(Some(&env)),
-                    Err(ExecError::InvalidEnv(_))
-                ),
-                "{name} must be rejected before the child is spawned"
-            );
-        }
-    }
-
-    #[test]
-    fn env_blacklist_matches_git_and_bash_func_prefixes_case_sensitively() {
-        let executor = test_executor();
-        for name in [
-            "GIT_SSH_COMMAND",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "BASH_FUNC_exec",
-        ] {
-            let env = json!({ name: "x" });
-            assert!(
-                matches!(
-                    executor.environment(Some(&env)),
-                    Err(ExecError::InvalidEnv(_))
-                ),
-                "prefix match must reject {name}"
-            );
-        }
-        // Case-sensitivity: lowercase look-alikes are inert on Linux and
-        // must keep flowing through to the child.
-        for name in ["git_config_global", "bash_func_exec", "pager", "ld_preload"] {
-            let env = json!({ name: "x" });
-            assert!(
-                executor.environment(Some(&env)).is_ok(),
-                "{name} must not match the case-sensitive blacklist"
-            );
-        }
-        // Exact names must not over-match neighboring spellings.
-        let env = json!({"PAGERR":"x","MYGIT_VALUE":"x","XNODE_OPTIONS":"x"});
-        assert!(executor.environment(Some(&env)).is_ok());
-    }
-
-    #[test]
-    fn unusable_workdir_is_rejected_as_invalid_params_not_internal() {
-        if unsafe { libc::geteuid() } == 0 {
-            // Root bypasses DAC checks, so a mode-000 directory stays
-            // usable for it and this probe cannot fail.
-            return;
-        }
-        let base = std::env::temp_dir().join(format!(
-            "arr-workdir-unit-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir_all(&base).unwrap();
-        let locked = base.join("mode-000");
-        fs::create_dir(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let executor = test_executor();
-        let outcome = executor.resolve_workdir(locked.to_str());
-        // Restore permissions before asserting so cleanup works even on failure.
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        match outcome {
-            Err(e @ ExecError::InvalidWorkdir(_)) => {
-                let (code, _message, data) = error(e);
-                assert_eq!(code, -32602);
-                assert_eq!(data["reason"], "INVALID_PARAMS");
-            }
-            Err(ExecError::InvalidEnv(m))
-            | Err(ExecError::AdmissionInvalid(m))
-            | Err(ExecError::Internal(m)) => {
-                panic!("expected InvalidWorkdir, got another error class: {m}")
-            }
-            Ok(_) => panic!("workdir validation accepted an unreadable directory"),
-        }
-        // A usable directory must keep resolving.
-        assert!(executor.resolve_workdir(base.to_str()).is_ok());
-        fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn cpu_rlimits_track_the_effective_timeout() {
-        // Sub-second budgets get at least the old 60 s grace...
-        assert_eq!(cpu_rlimits_for(Duration::from_secs(0)), (60, 120));
-        assert_eq!(cpu_rlimits_for(Duration::from_millis(500)), (61, 121));
-        // ...while long commands are no longer killed at a fixed 60 s:
-        assert_eq!(cpu_rlimits_for(Duration::from_secs(60)), (120, 180));
-        assert_eq!(
-            cpu_rlimits_for(Duration::from_secs(600)),
-            (660, 720),
-            "a 600 s command must not die at the old 60 s CPU cap"
-        );
-        // The RPC ceiling (3600 s) plus grace caps the budget.
-        assert_eq!(cpu_rlimits_for(Duration::from_secs(3600)), (3660, 3720));
-        assert_eq!(cpu_rlimits_for(Duration::from_secs(9000)), (3660, 3720));
-    }
-
-    #[test]
-    fn wait_errors_are_retried_only_for_plain_interruption() {
-        assert!(wait_error_is_retryable(&std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "EINTR from a handler without SA_RESTART"
-        )));
-        for fatal in [
-            std::io::Error::from_raw_os_error(libc::ECHILD),
-            std::io::Error::from_raw_os_error(libc::EINVAL),
-        ] {
-            assert!(
-                !wait_error_is_retryable(&fatal),
-                "non-EINTR wait errors must stay fatal"
-            );
-        }
-    }
-
-    #[test]
-    fn uid_task_count_sees_this_test_runner_and_no_impossible_uid() {
-        let uid = unsafe { libc::getuid() };
-        let ambient = uid_task_count(uid);
-        assert!(
-            ambient >= 1,
-            "the test process itself must be counted for its own uid"
-        );
-        assert_eq!(
-            uid_task_count(libc::uid_t::MAX),
-            0,
-            "no live task can be owned by UID_MAX"
-        );
-    }
-
-    fn pipe_pair() -> (fs::File, fs::File) {
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) }
-    }
-
-    #[test]
-    fn drain_keeps_buffered_data_but_gives_up_on_idle_shutdown() {
-        // Data plus EOF are honored even when shutdown was already set.
-        let (reader, writer) = pipe_pair();
-        let mut writer = writer;
-        writer.write_all(b"payload").unwrap();
-        drop(writer);
-        let shutdown = AtomicBool::new(true);
-        let drained = drain(reader, &shutdown);
-        assert_eq!(drained.data, b"payload".to_vec());
-        assert!(!drained.capped);
-        assert!(!drained.abandoned);
-
-        // An idle pipe whose write end is still held open (the wedged
-        // descendant case) makes the reader give up once shutdown is set.
-        let (reader, writer) = pipe_pair();
-        let shutdown = AtomicBool::new(true);
-        let began = Instant::now();
-        let drained = drain(reader, &shutdown);
-        drop(writer);
-        assert!(drained.abandoned, "reader must observe the shutdown flag");
-        assert!(drained.data.is_empty());
-        assert!(
-            began.elapsed() <= Duration::from_secs(2),
-            "reader took too long to give up: {:?}",
-            began.elapsed()
-        );
-
-        // Data written before the shutdown request is preserved even
-        // without EOF: the reader drains what is buffered and only then
-        // declares the stream abandoned.
-        let (reader, writer) = pipe_pair();
-        let mut writer = writer;
-        writer.write_all(b"partial").unwrap();
-        let shutdown = AtomicBool::new(true);
-        let drained = drain(reader, &shutdown);
-        drop(writer);
-        assert_eq!(drained.data, b"partial".to_vec());
-        assert!(drained.abandoned);
-    }
-}
+mod tests;

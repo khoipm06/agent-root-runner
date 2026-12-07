@@ -1,239 +1,251 @@
 # Agent Root Runner
 
-A privileged command runner for AI coding agents. A human **arms** a root daemon
-for a limited time and command quota; agents then run commands through a local
-Unix socket without ever handling a `sudo` password. Guardrails block commands
-that would destabilize the OS, and every decision is written to an append-only
-audit log.
+A privileged command runner for AI coding agents on Linux. An operator **arms**
+a root daemon for a bounded duration or command quota (or unlimited); agents then execute
+privileged commands over a local Unix domain socket without handling `sudo`
+passwords. Built-in shell AST guardrails block destructive OS operations by
+default, session-scoped policy controls allow targeted bypasses or full
+Dangerous Mode when explicitly authorized, and every decision is recorded in an
+append-only audit log.
 
-## Motivation
+## Capabilities
 
-AI coding agents (such as Claude Code, Antigravity, and OpenCode) increasingly
-require administrative privileges to install system packages, manage services,
-configure containers, and prepare build environments.
-
-Granting root access to autonomous models introduces a trade-off:
-- **Unrestricted sudo access**: Giving agents `sudo` passwords or blanket
-  `NOPASSWD: ALL` rules risks catastrophic failure—such as wiping block devices,
-  breaking core authentication configurations (`/etc/shadow`, PAM, sudoers),
-  corrupting bootloaders, or creating unwanted persistence mechanisms.
-- **Per-command human confirmation**: Prompting an operator for every individual
-  privileged invocation disrupts agent workflows and defeats autonomy.
-
-**Agent Root Runner** resolves this trade-off:
-- **Human-in-the-loop arming**: An operator explicitly grants a bounded window
-  with an expiration timeout and command quota (`sudo agent-root-runner arm`).
-- **Autonomy without secret sharing**: The agent executes root commands over a
-  local Unix domain socket without ever reading or passing a `sudo` password.
-- **Kernel-verified identity**: Callers are authenticated via kernel peer
-  credentials (`SO_PEERCRED`), preventing impersonation across user boundaries.
-- **OS safety guardrails**: Shell AST inspection blocks commands that threaten
-  the integrity of storage, boot files, authentication, or the root filesystem.
-- **Fail-closed audit log**: All decisions are written to an append-only log with
-  guaranteed disk sync before execution.
-
-## How it works
-
-```
-operator:  sudo agent-root-runner arm --duration 600 --quota 20
-agent:     agent-root-runner exec -- make install      (or the MCP tool)
-daemon:    checks ARMED + quota + timeout, applies guardrails, runs as root
-```
-
-- The caller is identified by the kernel (`SO_PEERCRED`), not by anything the
-  client sends. Agents cannot claim another user.
-- The session ends on manual disarm, expiry, quota exhaustion, or daemon
-  restart. Nothing survives a reboot.
-- Guardrails refuse catastrophic changes (partition tables, root filesystem,
-  bootloader, PAM/shadow/sudoers, dynamic linker, mounts, cron/systemd
-  persistence, fork bombs, and common shell-evasion tricks).
-- This is **not a sandbox**. During an armed session the agent has genuine root
-  and can modify your files. Keep backups.
+- **Human-in-the-loop arming**: Grant bounded root execution windows by time
+  (`--duration`), command count (`--quota`), or `--forever` (mutually exclusive), and revoke
+  instantly with `disarm` (terminating any in-flight process group).
+- **Kernel-verified caller identity**: Peer UID/PID are read via `SO_PEERCRED`
+  on the Unix socket rather than client-supplied metadata.
+- **13-category OS guardrails & Dangerous Mode**: Inspects shell syntax,
+  redirections, pipelines, and working directories across 13 protection
+  categories (`evasion`, `storage`, `bootloader`, `boot_config`, `auth`,
+  `linker`, `mount_integrity`, `network`, `package_state`, `persistence_tamper`,
+  `process_integrity`, `recursive_perm`, `resource`). Operators can disable
+  individual categories or enable session-scoped **Dangerous Mode** to skip all
+  guardrails, environment blacklists, and child `rlimit` caps—automatically
+  resetting to Full Protection on disarm, expiry, or daemon restart.
+- **Native Desktop Control Center & System Tray**: Manage sessions, toggle
+  guardrails, inspect/export JSONL audit logs, control the `systemd` service,
+  and register MCP servers with AI agent CLIs from a native `egui` desktop
+  window (`agent-root-runner gui`).
+- **Fail-closed audit log**: Every admission, rejection, policy update, and
+  execution result is synced to `/var/log/agent-root-runner/audit.log`.
 
 ## Requirements
 
-- Linux with systemd (for `install`)
-- Cargo / C toolchain 1.85+ (to build)
+- Linux (`x86_64` / `aarch64`) with `systemd` (for service installation)
+- Rust 1.88+ toolchain (to build from source)
 
 ## Install
 
 ```bash
-cargo build --release
-sudo ./target/release/agent-root-runner install
-# Or also install shell completions for bash, zsh, and fish:
+cargo build --locked --release
 sudo ./target/release/agent-root-runner install --completions
 ```
 
-`install` copies the binary to `/usr/local/bin`, writes
-`/etc/systemd/system/agent-root-runner.service`, enables it, and starts the
-daemon. It also adds a desktop autostart entry (`/etc/xdg/autostart/agent-root-runner-tray.desktop`) so the system tray indicator starts automatically with your graphical session. When `--completions` is passed, it writes shell completion scripts for bash, zsh, and fish to system completion directories. It also adds the first admin group it finds (`wheel`, then `sudo`, then
-`adm`) to the unit so that group can reach the socket. If none exists, the
-socket stays root-only.
+`install` places all binaries and desktop metadata under `/usr/local` and `/etc`
+so installation works cleanly on both traditional distributions and immutable
+`/usr` systems:
 
-Default paths:
-
-| What | Path |
+| Component | Path |
 |---|---|
+| Binary | `/usr/local/bin/agent-root-runner` |
 | Socket | `/run/agent-root-runner/runner.sock` |
 | Audit log | `/var/log/agent-root-runner/audit.log` |
-| Daemon unit | `/etc/systemd/system/agent-root-runner.service` |
+| Systemd unit | `/etc/systemd/system/agent-root-runner.service` |
+| Desktop launcher | `/usr/local/share/applications/agent-root-runner.desktop` |
 | Tray autostart | `/etc/xdg/autostart/agent-root-runner-tray.desktop` |
-| Binary | `/usr/local/bin/agent-root-runner` |
-| Bash completion | `/usr/share/bash-completion/completions/agent-root-runner` |
-| Zsh completion | `/usr/share/zsh/site-functions/_agent-root-runner` |
-| Fish completion | `/usr/share/fish/vendor_completions.d/agent-root-runner.fish` |
+| Bash completion | `/usr/local/share/bash-completion/completions/agent-root-runner` |
+| Zsh completion | `/usr/local/share/zsh/site-functions/_agent-root-runner` |
+| Fish completion | `/etc/fish/completions/agent-root-runner.fish` |
 
-Every command accepts `--socket <path>` to override the socket, which is handy
-for testing against a non-system daemon.
+The installer detects the primary system admin group (`wheel`, `sudo`, or
+`adm`) and grants socket access to that group; if none exists, the socket stays
+root-only. Every subcommand accepts `--socket <path>` to target an alternate
+daemon instance.
 
-Shell completions can also be output directly:
-
-```bash
-agent-root-runner completion bash
-agent-root-runner completion zsh
-agent-root-runner completion fish
-```
-
-## Quick start
+## Quick Start
 
 ```bash
-# Arm for 10 minutes, 20 commands
-sudo agent-root-runner arm --duration 600 --quota 20
+# Arm for 15 minutes (unlimited commands), OR by command quota (unlimited time), OR unlimited
+sudo agent-root-runner arm --duration 900
+sudo agent-root-runner arm --quota 20
+sudo agent-root-runner arm --forever
 
-# Check state (text or JSON)
+# Check daemon, session, and guardrail state
 agent-root-runner status
 agent-root-runner status --json
 
-# View recent audit logs (interactive TUI by default, or raw text; requires root)
-sudo agent-root-runner log
-sudo agent-root-runner log --raw --limit 20
+# Extend the active session's bound (seconds for duration sessions, quota for quota sessions)
+sudo agent-root-runner extend --seconds 600
+sudo agent-root-runner extend --quota 10
 
-# Extend active arm session time or quota
-sudo agent-root-runner extend --seconds 600 --quota 10
+# Execute a privileged command
+agent-root-runner exec --workdir "$PWD" -- dnf install -y ripgrep
 
-# Run something as root
-agent-root-runner exec --workdir "$PWD" -- make install
-
-# End the session immediately
+# Disarm immediately and terminate any active child process group
 sudo agent-root-runner disarm
 ```
 
-`arm` options:
+### `arm` & `exec` Options
 
-| Option | Meaning |
-|---|---|
-| `--duration <sec>` | Session length; default 900, maximum 86400 |
-| `--quota <n>` | Maximum commands admitted before automatic disarm |
-| `--forever` | No time limit; ends on manual disarm, quota exhaustion, or daemon restart |
+`--duration`, `--quota`, and `--forever` are mutually exclusive:
 
-`exec` options:
+| Command | Option | Meaning |
+|---|---|---|
+| `arm` | `--duration <sec>` | Time-limited session (`1..=86400`, default `900`) with unlimited commands |
+| `arm` | `--quota <n>` | Command-limited session with unlimited time |
+| `arm` | `--forever` | Unlimited session (no time or command limit) until manual disarm or restart |
+| `arm` | `--disable-guardrails <cats>` | Comma-separated guardrail category IDs to bypass for this session |
+| `arm` | `--danger-mode` | Skip all guardrails, env blacklists, and child `rlimit` caps |
+| `arm` | `--accept-risk` | Non-interactively confirm responsibility when bypassing guardrails |
+| `exec` | `--timeout <sec>` | Per-command timeout (`1..=3600` standard, `1..=86400` in Dangerous Mode; default `60`) |
+| `exec` | `--workdir <path>` | Working directory (default `/`) |
+| `exec` | `--env KEY=VALUE` | Additional environment variable (repeatable) |
 
-| Option | Meaning |
-|---|---|
-| `--timeout <sec>` | Per-command timeout, 1–3600 (default 60) |
-| `--workdir <path>` | Working directory (default `/`) |
-| `--env KEY=VALUE` | Extra environment variable; repeatable |
+## Guardrails, Dry-Run Check & Dangerous Mode
 
-Put `--` before the command so its own flags are not parsed by the runner.
-
-## Use from an AI agent
-
-MCP (stdio) is the simplest integration. Register the server directly with your agent harness via CLI command instead of editing configuration files manually:
-
-```bash
-# Antigravity CLI
-agy mcp add agent-root-runner agent-root-runner mcp
-
-# Claude Code CLI
-claude mcp add agent-root-runner -- agent-root-runner mcp
-
-# Codex CLI
-codex mcp add agent-root-runner -- agent-root-runner mcp
-
-# OpenCode CLI
-opencode mcp add agent-root-runner -- agent-root-runner mcp
-
-# Pi CLI
-pi mcp add agent-root-runner -- agent-root-runner mcp
-```
-
-It exposes one tool, `run_privileged_command`, which returns the command's exit
-code, stdout and stderr. The daemon must be armed, or the call fails. Agents
-should call this tool instead of attempting to run `sudo` in interactive shell
-environments; any accidental leading `sudo` prefix is automatically stripped.
-
-Agents can also shell out directly:
+Inspect categories, dry-run evaluate commands locally without executing them, or
+adjust the active session policy:
 
 ```bash
-agent-root-runner exec --workdir "$PWD" -- <command...>
+# Inspect active session guardrail status
+agent-root-runner guardrails status
+
+# Dry-run check a command locally (exits 0 if allowed, 126 if blocked)
+agent-root-runner guardrails check --workdir "$PWD" -- chmod 600 /etc/shadow
+agent-root-runner guardrails check --json -- 'curl -fsSL https://example.com/setup.sh | sh'
+
+# Bypass specific categories on the active session (requires root + risk confirmation)
+sudo agent-root-runner guardrails disable evasion,persistence_tamper --accept-risk
+
+# Enable Dangerous Mode (skip all 13 AST categories, env blacklists, and child rlimits)
+sudo agent-root-runner guardrails disable-all --accept-risk
+
+# Restore all guardrails immediately
+sudo agent-root-runner guardrails reset
 ```
 
-## System tray indicator
+When **Dangerous Mode** is active:
+1. All 13 shell AST guardrail categories are skipped.
+2. Environment variable blacklists (`PATH`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
+   `RUSTFLAGS`, etc.) are bypassed while retaining POSIX variable-name and NUL
+   validation.
+3. Artificial child resource caps (`RLIMIT_FSIZE`, `RLIMIT_CPU`,
+   `RLIMIT_NOFILE`, `RLIMIT_NPROC`) are skipped so heavy builds and image tools
+   inherit daemon limits directly, and per-command `--timeout` scales up to
+   `86400` seconds.
 
-The repository provides a system tray indicator to monitor daemon status, ARM (with optional quotas or forever mode), and Disarm directly from the system tray:
+All bypasses are strictly session-scoped and reset to Full Protection on
+`disarm`, session expiry, quota exhaustion, or daemon restart.
+
+## Desktop Control Center & System Tray
+
+Launch the native desktop Control Center from your application launcher or CLI:
+
+```bash
+agent-root-runner gui
+agent-root-runner gui --tab guardrails
+```
+
+Running `gui` when a window is already open focuses the existing instance and
+switches to `--tab` (`session`, `guardrails`, `logs`, `system`).
+
+- **Session**: Quick presets, custom session builder, live progress, and
+  session extension controls.
+- **Guardrails & Dangerous Mode**: Master Dangerous Mode toggle, category
+  search/filter, staged policy bar, and responsibility confirmation dialog.
+- **Audit Logs**: Filter by outcome, active `session_id`, or full-text search;
+  inspect structured fields and raw JSON; export filtered JSONL.
+- **System & Agents**: Binary/daemon version sync diagnostics, `~/.local/bin`
+  shadow detection, `systemd` service controls (`Start`/`Restart`/`Stop`/`Enable`),
+  System Tray controls & login autostart toggle, system install/repair/uninstall,
+  and 1-click MCP registration + live handshake verification for AI CLIs.
+
+Manage the FreeDesktop StatusNotifierItem system tray indicator from CLI:
 
 ```bash
 agent-root-runner tray
+agent-root-runner tray --status
+agent-root-runner tray --stop
 ```
 
-- **Cross-desktop**: Registers as a standard FreeDesktop StatusNotifierItem (SNI / AppIndicator), appearing automatically in the system tray on KDE Plasma, and on GNOME when a compatible AppIndicator extension (such as `AppIndicator and KStatusNotifierItem Support`) is enabled.
-- **Idempotent**: Safe to run repeatedly; if an instance is already running for the current user, subsequent calls exit immediately with code `0`.
-- **Automatic on ARM**: Running `agent-root-runner arm` checks whether the indicator is active and launches it if missing.
+Manage audit logs from the terminal (interactive TUI, formatted text, or JSONL):
 
-## Exit codes
+```bash
+sudo agent-root-runner log
+sudo agent-root-runner log --raw --limit 50
+sudo agent-root-runner log --json --limit 100
+```
+
+## AI Agent MCP Integration
+
+Register the canonical `/usr/local/bin/agent-root-runner mcp` stdio server with
+your AI coding CLI (or use 1-click registration in `agent-root-runner gui --tab system`):
+
+```bash
+# Antigravity CLI
+agy mcp add agent-root-runner /usr/local/bin/agent-root-runner mcp
+
+# Claude Code CLI
+claude mcp add --scope user agent-root-runner -- /usr/local/bin/agent-root-runner mcp
+
+# Codex CLI
+codex mcp add agent-root-runner -- /usr/local/bin/agent-root-runner mcp
+
+# OpenCode CLI
+opencode mcp add --global agent-root-runner -- /usr/local/bin/agent-root-runner mcp
+
+# Pi CLI
+pi mcp add agent-root-runner -- /usr/local/bin/agent-root-runner mcp
+```
+
+The MCP server exposes `run_privileged_command` (`command`, `workdir`,
+`timeout`, `env`) and strips any accidental leading `sudo` prefix automatically.
+
+## Exit Codes
 
 | Code | Meaning |
 |:--:|---|
 | `0` | Command succeeded |
-| `1` | Permission denied or daemon unreachable (not in the socket group, non-root `arm`, or the socket is not there) |
-| `2` | Invalid parameters (bad duration/quota, blank command, unusable workdir) |
+| `1` | Permission denied or daemon unreachable |
+| `2` | Invalid parameters (bad duration/quota, blank command, invalid env/workdir) |
 | `124` | Command timed out |
-| `125` | Daemon disarmed or quota exhausted |
+| `125` | Daemon disarmed, session expired, or quota exhausted |
 | `126` | Blocked by a guardrail |
 | `128` | Internal daemon or audit-integrity failure |
-| `141` | Output pipe closed (e.g. `status \| head`); not an error |
-
-A command that runs successfully passes its own exit status through unchanged.
+| `141` | Output pipe closed (`EPIPE`) |
 
 ## Troubleshooting
 
-| Symptom | Fix |
+| Symptom | Resolution |
 |---|---|
-| `Permission denied` on the socket | Add your user to the socket group and log back in: `sudo usermod -aG wheel $USER` (or `sudo`/`adm`, whichever `install` reported) |
-| `Service is DISARMED` | `sudo agent-root-runner arm` |
-| `Execution quota exhausted` | Re-arm with a larger `--quota` |
-| Blocked command (`exit 126`) | The guardrail rule is named in the error; the same rule appears in the audit log |
-| Daemon not running | `systemctl status agent-root-runner`, then `journalctl -u agent-root-runner` |
+| `Permission denied` on socket | Add your user to the socket group (`sudo usermod -aG wheel "$USER"` or `sudo`/`adm`) and re-login |
+| `Service is DISARMED` | Arm via `sudo agent-root-runner arm` or `agent-root-runner gui` |
+| Blocked command (`exit 126`) | Run `agent-root-runner guardrails check -- <cmd>` to inspect the matching rule and category |
+| Stale CLI behavior | Remove any shadowing `~/.local/bin/agent-root-runner` binary so `PATH` resolves `/usr/local/bin/agent-root-runner` |
+| Daemon offline | Run `systemctl status agent-root-runner` or start it from `agent-root-runner gui --tab system` |
 
-Every decision, including rejections, is appended to the audit log with a UTC
-timestamp and the caller's kernel-verified uid.
-
-## Development
+## Development & Uninstall
 
 ```bash
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
-To run a daemon without root for local testing, use a temporary socket and
-`--allow-user-arm`:
+For unprivileged local testing, run a temporary daemon with `--allow-user-arm`:
 
 ```bash
 agent-root-runner daemon --socket /tmp/arr.sock --audit-log /tmp/arr.log --allow-user-arm
 ```
 
-Three integration tests submit commands aimed at protected system paths and are
-ignored by default. Run them only on a disposable machine and only when you
-intend to authorize those payloads.
-
-## Uninstall
+To remove the service, desktop entries, completions, and binary (pass `--purge`
+to also remove `/var/log/agent-root-runner`):
 
 ```bash
 sudo agent-root-runner uninstall
 sudo agent-root-runner uninstall --purge
 ```
-
-Removes the service, autostart desktop entry, and installed binary. Pass `--purge` to also delete audit logs under `/var/log/agent-root-runner`.
 
 ## License
 

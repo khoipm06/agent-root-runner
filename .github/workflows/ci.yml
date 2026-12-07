@@ -25,9 +25,11 @@ jobs:
       - name: Set up toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Lint with clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run native unit and integration tests
         run: cargo test --locked --all-targets
 
@@ -52,6 +54,8 @@ jobs:
           target/release/agent-root-runner --help
           target/release/agent-root-runner daemon --help
           target/release/agent-root-runner exec --help
+          target/release/agent-root-runner guardrails --help
+          target/release/agent-root-runner gui --help
           target/release/agent-root-runner mcp --help
           ! ldd target/release/agent-root-runner | grep -i python
       - name: Smoke-test release executable
