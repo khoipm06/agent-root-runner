@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-07
+### Added
+- Native desktop Control Center (`agent-root-runner gui` / `ui`) for session management, guardrail configuration, audit log inspection and JSONL export, daemon service controls, and AI agent MCP registration.
+- Session-scoped guardrail overrides and Dangerous Mode (`--danger-mode`, `--disable-guardrail`, `guardrails status|check|disable|enable|danger|reset`), automatically reverting to full protection on disarm, timeout, or quota exhaustion.
+- Interactive TUI audit log viewer (`agent-root-runner log`, with `--raw` and `--json` output modes).
+- Shell completion generator (`agent-root-runner completion`) with `install --completions`, `uninstall --purge`, and tray lifecycle subcommands (`tray --status`, `--stop`, `--restart`).
+
+### Changed
+- Enforced mutually exclusive ARM session limits (duration-only, command-quota-only, or unlimited) across CLI, RPC, GUI, and system tray extension actions.
+- Modularized the Rust codebase into dedicated subsystems (`daemon`, `executor`, `guardrails`, `state`, `rpc`, `mcp`, `installer`, `tray`, `gui`, `tui`, `audit_view`) and enforced `cargo clippy --locked --all-targets -- -D warnings` in CI.
+
+### Fixed
+- Hardened Unix socket permissions and ownership checks, non-blocking process reaping, MCP request concurrency, and policy generation fencing across session transitions.
+- Hardened system tray locking (`O_NOFOLLOW`/`O_NONBLOCK`), `pidfd`-validated restart handling, `systemd-run --user` launch isolation, and lossless non-UTF-8 socket path propagation.
+- Protected live audit logs from overwrite during JSONL export, bounded privileged helper I/O, and tightened atomic binary and desktop entry installation.
+
 ## [1.2.1] - 2026-11-10
 ### Added
 - Desktop notifications via `notify-send` when an ARM session has ≤60 seconds remaining.
